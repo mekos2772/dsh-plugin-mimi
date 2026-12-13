@@ -73,22 +73,28 @@ class CompanionController(QObject):
     def handle_command(self, text: str) -> bool | None:
         if not self.actions.enabled or parse_command(text, now=self.service.wall_clock()) is None:
             return None
-        try:
-            result = self.actions.execute({"op": "command", "text": text})
-        except ValueError as exc:
-            self._feedback(str(exc))
-            return True
-        self.refresh()
-        focus = self.service.focus
-        if focus is not None and focus.id != self._last_focus_id:
-            # 新的一段专注开始了：与当前任务建立关联。
-            self._last_focus_id = focus.id
-            self._notify_focus_started(result.get("message", ""))
-        if result.get("section"):
-            self.request_panel(result["section"])
-        elif result.get("message"):
-            self._feedback(result["message"])
+        ok, message = self.run_local({"op": "command", "text": text})
+        self._feedback(message)
         return True
+
+    def run_local(self, action: dict) -> tuple[bool, str]:
+        """桌面快捷指令和今日助手共用同一组本地操作。"""
+        previous = self.service.focus
+        try:
+            result = self.actions.execute(action)
+        except ValueError as exc:
+            return False, str(exc)
+        self.refresh()
+        message = result.get("message", "")
+        focus = self.service.focus
+        if focus is not None and focus is not previous and focus.kind == "focus":
+            self._last_focus_id = focus.id
+            self._notify_focus_started(message)
+        if result.get("section"):
+            self.panel_requested.emit(result["section"])
+        if self.service.store and self.service.store.error:
+            message += "\n" + self.service.store.error
+        return True, message
 
     def refresh(self) -> None:
         outfit = getattr(self.engine, "outfit", None)

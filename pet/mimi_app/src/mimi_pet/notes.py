@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .debug_log import dbg
@@ -103,6 +103,9 @@ class NoteBook:
         )
         self.clock = clock
         self.notes: dict[str, Note] = {}
+        self.version = 0
+        self._counts_version = -1
+        self._counts = (0, 0, 0)
         self.error = ""
         self._load()
 
@@ -133,11 +136,31 @@ class NoteBook:
             self.notes[note.id] = note
         self.purge_expired()
 
-    def _save(self) -> bool:
-        payload = {"notes": [asdict(n) for n in self.notes.values()]}
-        ok = self.store.save(payload)
-        self.error = self.store.error
-        return ok
+    def _commit(self, note: Note | None = None, *, remove=()) -> bool:
+        """先落盘再发布改动，保留界面持有的 Note 引用和失败重试的版本号。"""
+        pending = self.notes.copy()
+        if note is not None:
+            pending[note.id] = note
+        for nid in remove:
+            pending.pop(nid, None)
+        if not self.store.save({"notes": [asdict(n) for n in pending.values()]}):
+            self.error = "便签保存失败，请检查文件权限或磁盘空间后重试。"
+            return False
+        self.version += 1
+        self.error = ""
+        if note is not None:
+            current = self.notes.get(note.id)
+            if current is None:
+                self.notes[note.id] = note
+            else:
+                vars(current).update(vars(note))
+        for nid in remove:
+            self.notes.pop(nid, None)
+        return True
+
+    def _update(self, note: Note, message: str, **changes) -> tuple[bool, str]:
+        candidate = replace(note, **changes, updated_at=self.clock(), revision=note.revision + 1)
+        return (True, message) if self._commit(candidate) else (False, self.error)
 
     # ------------------------------------------------------------ 查询
 
@@ -170,8 +193,26 @@ class NoteBook:
         hits.sort(key=lambda n: (not n.pinned, -n.updated_at))
         return hits[:limit]
 
+    def _status_counts(self) -> tuple[int, int, int]:
+        # 快照只需要数字。成功提交后才更新版本，失败时仍沿用原计数。
+        if self._counts_version == self.version:
+            return self._counts
+        active = trashed = 0
+        for note in self.notes.values():
+            if note.status == STATE_ACTIVE:
+                active += 1
+            elif note.status == STATE_TRASHED:
+                trashed += 1
+        self._counts = (len(self.notes) - trashed, active, trashed)
+        self._counts_version = self.version
+        return self._counts
+
     def count(self) -> int:
-        return len(self._alive())
+        return self._status_counts()[0]
+
+    def summary(self) -> dict:
+        count, active, trashed = self._status_counts()
+        return {"count": count, "active": active, "trashed": trashed, "error": self.error}
 
     # ------------------------------------------------------------ 写操作
 
@@ -195,12 +236,8 @@ class NoteBook:
             created_at=now,
             updated_at=now,
         )
-        self.notes[note.id] = note
-        saved = self._save()
-        if not saved:
-            # 先说要命的那句：内容只在内存里，重启就没了。
-            message = "没能写入磁盘，重启后会丢失。\n" + (self.error or "")
-            return note, message.strip()
+        if not self._commit(note):
+            return None, self.error
         return note, "已记下。"
 
     def update(
@@ -220,31 +257,29 @@ class NoteBook:
         if expected_revision is not None and note.revision != expected_revision:
             return False, "这条便签在别处被改过了，已保留你的草稿，请确认后再保存。"
 
+        changes = {}
         if body is not None:
             text = body.strip()
             if not text:
                 return False, "便签内容不能为空。"
             if len(text) > BODY_LIMIT:
                 return False, f"便签最多 {BODY_LIMIT} 个字。"
-            note.body = text
+            changes["body"] = text
         if tags is not None:
-            note.tags = normalise_tags(tags)
+            try:
+                changes["tags"] = normalise_tags(tags)
+            except NoteError as exc:
+                return False, str(exc)
         if pinned is not None:
-            note.pinned = bool(pinned)
-        note.updated_at = self.clock()
-        note.revision += 1
-        saved = self._save()
-        return True, ("已更新。" if saved else "已更新，但保存失败。")
+            changes["pinned"] = bool(pinned)
+        return self._update(note, "已更新。", **changes)
 
     def archive(self, note_id: str, archived: bool = True) -> tuple[bool, str]:
         note = self.notes.get(note_id)
         if note is None or note.status == STATE_TRASHED:
             return False, "这条便签已经删除了。"
-        note.status = STATE_ARCHIVED if archived else STATE_ACTIVE
-        note.updated_at = self.clock()
-        note.revision += 1
-        self._save()
-        return True, ("已归档。" if archived else "已恢复到便签列表。")
+        return self._update(note, "已归档。" if archived else "已恢复到便签列表。",
+                            status=STATE_ARCHIVED if archived else STATE_ACTIVE)
 
     def delete(self, note_id: str) -> tuple[bool, str]:
         note = self.notes.get(note_id)
@@ -252,22 +287,16 @@ class NoteBook:
             return False, "没有找到这条便签。"
         if note.status == STATE_TRASHED:
             return False, "这条便签已经在回收站里了。"
-        note.status = STATE_TRASHED
-        note.deleted_at = self.clock()
-        note.revision += 1
-        self._save()
-        return True, "已移到回收站，7 天内可以恢复。"
+        return self._update(note, "已移到回收站，7 天内可以恢复。",
+                            status=STATE_TRASHED, deleted_at=self.clock())
 
     def restore(self, note_id: str) -> tuple[bool, str]:
         note = self.notes.get(note_id)
         if note is None or note.status != STATE_TRASHED:
             return False, "回收站里没有这条便签。"
-        note.status = STATE_ACTIVE
-        note.deleted_at = 0.0
-        note.updated_at = self.clock()
-        note.revision += 1
-        self._save()
-        return True, "已恢复。"
+        if self.count() >= NOTE_LIMIT:
+            return False, f"便签已达到 {NOTE_LIMIT} 条上限，请先清理。"
+        return self._update(note, "已恢复。", status=STATE_ACTIVE, deleted_at=0.0)
 
     def purge(self, note_id: str) -> tuple[bool, str]:
         note = self.notes.get(note_id)
@@ -275,8 +304,8 @@ class NoteBook:
             return False, "没有找到这条便签。"
         if note.status != STATE_TRASHED:
             return False, "只有回收站里的便签才能永久删除。"
-        del self.notes[note_id]
-        self._save()
+        if not self._commit(remove=[note_id]):
+            return False, self.error
         return True, "已永久删除。"
 
     def purge_expired(self) -> int:
@@ -286,19 +315,13 @@ class NoteBook:
             nid for nid, n in self.notes.items()
             if n.status == STATE_TRASHED and 0 < n.deleted_at < deadline
         ]
-        for nid in expired:
-            del self.notes[nid]
-        if expired:
-            self._save()
-        return len(expired)
+        return len(expired) if expired and self._commit(remove=expired) else 0
 
     def link_task(self, note_id: str, task_id: str) -> None:
         note = self.notes.get(note_id)
         if note is None or task_id in note.linked_task_ids:
             return
-        note.linked_task_ids.append(task_id)
-        note.revision += 1
-        self._save()
+        self._update(note, "已关联。", linked_task_ids=[*note.linked_task_ids, task_id])
 
     # ------------------------------------------------------------ 导出
 

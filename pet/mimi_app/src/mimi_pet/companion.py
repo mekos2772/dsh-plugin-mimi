@@ -98,6 +98,10 @@ class Reminder:
             raise ValueError("invalid reminder status")
         return item
 
+    def notice_text(self) -> str:
+        due = datetime.fromtimestamp(self.due_at).strftime("%m月%d日 %H:%M")
+        return f"提醒：{self.text}（约定 {due}）"
+
 
 @dataclass
 class Notice:
@@ -270,10 +274,9 @@ class CompanionService:
         for reminder in self.reminders:
             if reminder.status == "scheduled" and reminder.due_at <= now:
                 reminder.status = "due"
-                due = datetime.fromtimestamp(reminder.due_at).strftime("%m月%d日 %H:%M")
                 self._notice(Notice(
                     f"reminder:{reminder.id}:{reminder.occurrence}",
-                    f"提醒：{reminder.text}（约定 {due}）", now, "reminder", reminder.id,
+                    reminder.notice_text(), now, "reminder", reminder.id,
                 ))
                 changed = True
         if changed:
@@ -418,11 +421,15 @@ class CompanionService:
             reminder.text = text.strip()
         if status:
             reminder.status = status
-        # Retire stale pending bubbles when their item has been handled,
-        # edited or snoozed. A snooze will create a new occurrence at due time.
-        for notice in self.notices:
-            if notice.source_id == reminder.id:
+        # Renaming an overdue item during quiet time must not consume its
+        # pending notification. Keep delivered history as it was shown.
+        for notice in self.pending_notices:
+            if notice.kind != "reminder" or notice.source_id != reminder.id:
+                continue
+            if status or due_at is not None:
                 notice.delivered = True
+            else:
+                notice.text = reminder.notice_text()
         self._trim_reminders()
         self._changed()
         if status:

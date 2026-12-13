@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from .debug_log import dbg
 from .expansion_store import JsonStore
@@ -72,6 +72,11 @@ class TaskRun:
         return None
 
     @property
+    def last_done_step(self) -> Step | None:
+        done = (step for step in reversed(self.steps) if step.status == STEP_DONE)
+        return max(done, key=lambda step: step.completed_at, default=None)
+
+    @property
     def done_count(self) -> int:
         return sum(1 for s in self.steps if s.status == STEP_DONE)
 
@@ -106,6 +111,9 @@ class TaskBoard:
         )
         self.clock = clock
         self.tasks: dict[str, TaskRun] = {}
+        self.version = 0
+        self._counts_version = -1
+        self._counts = (0, 0)
         self.active_id = ""
         self.error = ""
         self._load()
@@ -146,23 +154,34 @@ class TaskBoard:
                 continue
             self.tasks[task.id] = task
         active = str(payload.get("active_id", ""))
-        if active in self.tasks and self.tasks[active].is_open:
-            self.active_id = active
-        else:
-            # 记录里 active 丢了就按当前状态重算，避免两个任务同时"进行中"。
-            for task in self.tasks.values():
-                if task.status == STATUS_ACTIVE:
+        for task in self.tasks.values():
+            if task.status == STATUS_ACTIVE:
+                if task.id == active:
+                    self.active_id = active
+                else:
                     task.status = STATUS_PAUSED
-            self.active_id = ""
 
-    def _save(self) -> bool:
-        payload = {
-            "active_id": self.active_id,
-            "tasks": [asdict(t) for t in self.tasks.values()],
-        }
-        ok = self.store.save(payload)
-        self.error = self.store.error
-        return ok
+    def _commit(self, *updates: TaskRun, active_id: str | None = None) -> bool:
+        """同一次写入提交任务及其活动指针；失败时不改变当前进度。"""
+        current_id = self.active_id if active_id is None else active_id
+        pending = self.tasks.copy()
+        pending.update((task.id, task) for task in updates)
+        payload = {"active_id": current_id, "tasks": [asdict(t) for t in pending.values()]}
+        if not self.store.save(payload):
+            self.error = "任务保存失败，请检查文件权限或磁盘空间后重试。"
+            return False
+        self.error = ""
+        self.version += 1
+        self.active_id = current_id
+        for task in updates:
+            if task.id in self.tasks:
+                vars(self.tasks[task.id]).update(vars(task))
+            else:
+                self.tasks[task.id] = task
+        return True
+
+    def _changed(self, task: TaskRun, **changes) -> TaskRun:
+        return replace(task, updated_at=self.clock(), revision=task.revision + 1, **changes)
 
     # ------------------------------------------------------------ 查询
 
@@ -172,6 +191,23 @@ class TaskBoard:
     def active(self) -> TaskRun | None:
         return self.tasks.get(self.active_id) if self.active_id else None
 
+    def _status_counts(self) -> tuple[int, int]:
+        # 避免为计数排序全部历史。只缓存整数，当前任务和步骤始终从活对象读取。
+        if self._counts_version == self.version:
+            return self._counts
+        opened = completed = 0
+        for task in self.tasks.values():
+            if task.is_open:
+                opened += 1
+            elif task.status == STATUS_COMPLETED:
+                completed += 1
+        self._counts = (opened, completed)
+        self._counts_version = self.version
+        return self._counts
+
+    def open_count(self) -> int:
+        return self._status_counts()[0]
+
     def open_tasks(self) -> list[TaskRun]:
         return sorted(
             (t for t in self.tasks.values() if t.is_open),
@@ -179,9 +215,11 @@ class TaskBoard:
         )
 
     def completed(self, *, limit: int = 20) -> list[TaskRun]:
-        items = [t for t in self.tasks.values() if t.status == STATUS_COMPLETED]
-        items.sort(key=lambda t: -t.updated_at)
-        return items[:limit]
+        return self.history(STATUS_COMPLETED)[:limit]
+
+    def history(self, status: str) -> list[TaskRun]:
+        return sorted((t for t in self.tasks.values() if t.status == status),
+                      key=lambda t: -t.updated_at)
 
     # ------------------------------------------------------------ 创建
 
@@ -199,7 +237,7 @@ class TaskBoard:
         if len(steps) > MAX_STEPS:
             raise TaskError(f"最多拆成 {MAX_STEPS} 步。")
         clean_steps = [_clean(s, limit=STEP_LIMIT, what="步骤") for s in steps]
-        if len(self.open_tasks()) >= OPEN_TASK_LIMIT:
+        if self.open_count() >= OPEN_TASK_LIMIT:
             return None, f"还没结束的任务有 {OPEN_TASK_LIMIT} 个，先完成或取消一些吧。"
 
         now = self.clock()
@@ -212,14 +250,12 @@ class TaskBoard:
             created_at=now,
             updated_at=now,
         )
-        self.tasks[task.id] = task
-        message = "记下了。"
         if start:
-            ok, activated = self.activate(task.id)
-            message = activated
-        else:
-            self._save()
-        return task, message
+            ok, message = self._activate(task)
+            return (self.tasks[task.id] if ok else None), message
+        if not self._commit(task):
+            return None, self.error
+        return task, "记下了。"
 
     # ------------------------------------------------------------ 状态流转
 
@@ -229,22 +265,19 @@ class TaskBoard:
             return False, "没有找到这个任务。"
         if not task.is_open:
             return False, "这个任务已经结束了。"
+        return self._activate(task)
+
+    def _activate(self, task: TaskRun) -> tuple[bool, str]:
         current = self.active()
-        if current is not None and current.id != task_id:
-            # 一次只陪一步：旧任务自动进 paused，不丢进度。
-            current.status = STATUS_PAUSED
-            current.updated_at = self.clock()
-            current.revision += 1
-        task.status = STATUS_ACTIVE
-        task.updated_at = self.clock()
-        task.revision += 1
-        self.active_id = task.id
-        saved = self._save()
-        hint = "" if saved else "\n（保存失败，重启后可能丢失）"
+        updates = [self._changed(task, status=STATUS_ACTIVE)]
+        if current is not None and current.id != task.id:
+            updates.append(self._changed(current, status=STATUS_PAUSED))
         step = task.current_step
         if step is None:
-            return True, f"「{task.title}」的步骤都完成了。" + hint
-        return True, f"现在只做这一步：{step.text}" + hint
+            return False, "没有待完成的步骤。"
+        if not self._commit(*updates, active_id=task.id):
+            return False, self.error
+        return True, f"现在只做这一步：{step.text}"
 
     def pause(self, task_id: str) -> tuple[bool, str]:
         task = self.tasks.get(task_id)
@@ -252,12 +285,8 @@ class TaskBoard:
             return False, "没有找到这个任务。"
         if task.status != STATUS_ACTIVE:
             return False, "这个任务当前不在进行中。"
-        task.status = STATUS_PAUSED
-        task.updated_at = self.clock()
-        task.revision += 1
-        if self.active_id == task.id:
-            self.active_id = ""
-        self._save()
+        if not self._commit(self._changed(task, status=STATUS_PAUSED), active_id=""):
+            return False, self.error
         return True, "先停在这儿，回来接着做。"
 
     def complete_step(self, task_id: str, step_id: str = "") -> tuple[bool, dict]:
@@ -279,34 +308,29 @@ class TaskBoard:
         if step.status == STEP_DONE:
             return True, {"message": "这一步已经完成过了。", "already": True}
 
-        step.status = STEP_DONE
-        step.completed_at = self.clock()
-        task.updated_at = self.clock()
-        task.revision += 1
+        if task.id != self.active_id or task.status != STATUS_ACTIVE:
+            return False, {"message": "请先在任务列表里接着做这件事。"}
+        if step is not task.current_step:
+            return False, {"message": "请按顺序完成当前步骤。"}
 
-        event = ""
-        finished = False
-        if task.current_step is None:
-            task.status = STATUS_COMPLETED
-            if self.active_id == task.id:
-                self.active_id = ""
+        done = replace(step, status=STEP_DONE, completed_at=self.clock())
+        updated = self._changed(task, steps=[done if s is step else s for s in task.steps])
+        finished = updated.current_step is None
+        if finished:
+            updated.status = STATUS_COMPLETED
             event = EVENT_TASK_DONE
-            finished = True
             message = f"「{task.title}」全部完成。"
         else:
             event = EVENT_STEP_DONE
-            message = f"完成一步，接下来：{task.current_step.text}"
-        self._save()
-        # 事件去重：同一个 revision 只播一次
-        key = f"{event}:{task.revision}"
-        play = key not in task.emitted_events
-        if play:
-            task.emitted_events.append(key)
-            self._save()
+            message = f"完成一步，接下来：{updated.current_step.text}"
+        key = f"{task.id}:{event}:{updated.revision}"
+        updated.emitted_events = [*task.emitted_events, key]
+        if not self._commit(updated, active_id="" if finished else task.id):
+            return False, {"message": self.error}
         return True, {
             "message": message,
-            "event": event if play else "",
-            "event_key": key if play else "",
+            "event": event,
+            "event_key": key,
             "finished": finished,
             "task_id": task.id,
             "step_id": step.id,
@@ -317,69 +341,68 @@ class TaskBoard:
         task = self.tasks.get(task_id)
         if task is None:
             return False, "没有找到这个任务。"
-        done = [s for s in task.steps if s.status == STEP_DONE]
-        if not done:
+        last = task.last_done_step
+        if last is None:
             return False, "还没有已完成步骤可以撤销。"
-        last = max(done, key=lambda s: s.completed_at)
-        last.status = STEP_PENDING
-        last.completed_at = 0.0
-        task.status = STATUS_ACTIVE
-        task.updated_at = self.clock()
-        task.revision += 1
-        if not self.active_id:
-            self.active_id = task.id
-        self._save()
+        if task.status == STATUS_CANCELLED:
+            return False, "请先恢复已取消的任务。"
+        if not task.is_open and self.open_count() >= OPEN_TASK_LIMIT:
+            return False, "任务列表已满，请先完成或取消一个任务。"
+        pending = replace(last, status=STEP_PENDING, completed_at=0.0)
+        active_id = self.active_id or task.id
+        updated = self._changed(
+            task, steps=[pending if s is last else s for s in task.steps],
+            status=STATUS_ACTIVE if active_id == task.id else STATUS_PAUSED,
+        )
+        if not self._commit(updated, active_id=active_id):
+            return False, self.error
         return True, f"已撤销「{last.text}」，可以重做。"
 
     def cancel(self, task_id: str) -> tuple[bool, str]:
         task = self.tasks.get(task_id)
-        if task is None:
-            return False, "没有找到这个任务。"
-        if task.status == STATUS_CANCELLED:
-            return False, "这个任务已经取消了。"
-        task.status = STATUS_CANCELLED
-        task.updated_at = self.clock()
-        task.revision += 1
-        if self.active_id == task.id:
-            self.active_id = ""
-        self._save()
-        return True, "已取消，想继续随时能找回。"
+        if task is None or not task.is_open:
+            return False, "这个任务已经结束了。"
+        active = "" if self.active_id == task_id else self.active_id
+        if not self._commit(self._changed(task, status=STATUS_CANCELLED), active_id=active):
+            return False, self.error
+        return True, "已取消，可在「已取消」中恢复。"
 
     def reopen(self, task_id: str) -> tuple[bool, str]:
         task = self.tasks.get(task_id)
         if task is None:
             return False, "没有找到这个任务。"
-        if task.status in (STATUS_DRAFT, STATUS_QUEUED, STATUS_ACTIVE, STATUS_PAUSED):
+        if task.status == STATUS_COMPLETED:
+            return self.undo_step(task_id)
+        if task.status != STATUS_CANCELLED:
             return False, "这个任务还在。"
-        task.status = STATUS_PAUSED
-        task.updated_at = self.clock()
-        task.revision += 1
-        self._save()
-        return True, "已放回进行列表。"
+        if self.open_count() >= OPEN_TASK_LIMIT:
+            return False, "任务列表已满，请先完成或取消一个任务。"
+        if not self._commit(self._changed(task, status=STATUS_PAUSED)):
+            return False, self.error
+        return True, "已恢复，在「未完成」中点接着做。"
 
     def attach_focus(self, task_id: str, focus_session_id: str) -> None:
         task = self.tasks.get(task_id)
-        if task is None:
-            return
-        task.focus_session_id = focus_session_id
-        task.revision += 1
-        self._save()
+        if task is not None:
+            self._commit(self._changed(task, focus_session_id=focus_session_id))
 
     # ------------------------------------------------------------ 摘要
 
     def summary(self) -> dict:
+        opened, completed = self._status_counts()
         active = self.active()
+        current = active.current_step if active else None
         return {
             "active": None if active is None else {
                 "id": active.id,
                 "title": active.title,
                 "progress": active.progress_text,
-                "current": active.current_step.text if active.current_step else "",
+                "current": current.text if current else "",
                 "steps": [
                     {"id": s.id, "text": s.text, "done": s.status == STEP_DONE}
                     for s in active.steps
                 ],
             },
-            "open_count": len(self.open_tasks()),
-            "completed_count": len(self.completed(limit=1000)),
+            "open_count": opened,
+            "completed_count": min(completed, 1000),  # 保持原有摘要上限
         }

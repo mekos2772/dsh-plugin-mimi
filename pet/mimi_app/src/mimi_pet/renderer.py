@@ -9,6 +9,7 @@ exclusively by the GUI adapter.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,10 @@ from .frame_player import FrameSample
 from .image_cache import ImageCache
 from .rig_model import RigModel, resolve_expression_master
 from .state_machine import PetState
+
+# A tracked plate includes the entire character (1.5 MiB at 256×384, DPR 2).
+# Keep at most 64 such plates, down from 560 possible quarter-pixel positions.
+_GAZE_BUDGET_BYTES = 96 * 1024 * 1024
 
 
 @contextmanager
@@ -321,8 +326,9 @@ class QtRenderer:
             self._flat_rig = True
         self._pickup_y = head_pivot * master_scale * self._px_scale + self._ty_disp
         self._layer_pixmaps: dict[str, QPixmap] = {}
-        self._head_pixmaps: dict[tuple[float, float], QPixmap] = {}
-
+        self._head_pixmaps: OrderedDict[tuple[float, float], QPixmap] = OrderedDict()
+        self._last_registered: tuple[tuple, QPixmap] | None = None
+        self._last_expression: tuple[tuple, QPixmap] | None = None
 
     # ------------------------------------------------------------- canvas
 
@@ -379,6 +385,11 @@ class QtRenderer:
             and abs(squash - 1.0) < 1e-6
         ):
             return pixmap
+        # A thinking/tool frame lasts several ticks. Only its source and the
+        # exact transform affect this plate. Bubbles and scenery draw later.
+        key = (pixmap.cacheKey(), scale_x, scale_y, squash, snapshot.pivot_display, snapshot.body_tilt)
+        if self._last_registered is not None and self._last_registered[0] == key:
+            return self._last_registered[1]
         pivot_x, pivot_y = snapshot.pivot_display
         canvas = self._new_canvas()
         with _painting(canvas) as painter:
@@ -393,7 +404,9 @@ class QtRenderer:
             transform.translate(-pivot_x, -pivot_y)
             painter.setTransform(transform)
             painter.drawPixmap(0, 0, pixmap)
-        return self._finish_canvas(canvas)
+        result = self._finish_canvas(canvas)
+        self._last_registered = (key, result)
+        return result
 
     def _render_drag_pose(self, snapshot: RenderSnapshot) -> QPixmap:
         """Hybrid drag: the approved pose frame plus program micro-tune.
@@ -462,10 +475,7 @@ class QtRenderer:
         breathe_scale = 1.0 + breathe * 0.006
         # Click reaction: a soft vertical squash and rebound (0..1 pulse).
         click_squash = 1.0 - snapshot.click_react * 0.05
-        try:
-            head_file = self._head_file(snapshot.expression)
-        except KeyError:
-            head_file = Path()
+        head_file = None if self._flat_rig else self._head_file(snapshot.expression)
 
         with _painting(canvas) as painter:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -490,7 +500,6 @@ class QtRenderer:
                     click_squash=click_squash,
                 )
 
-        pixmap = self._finish_canvas(canvas)
         # Root spring offset: the character sways inside the fixed window.
         # The vertical spring is suppressed while dragging: without vertical
         # drag assets the character must keep one fixed height (no crouch
@@ -498,11 +507,10 @@ class QtRenderer:
         root_drag_y = 0.0 if snapshot.state == "DRAGGING" else snapshot.root_drag_y
         if snapshot.root_drag_x or root_drag_y:
             shifted = self._new_canvas()
-            shifted.fill(Qt.GlobalColor.transparent)
             with _painting(shifted) as p2:
                 p2.drawImage(QPointF(snapshot.root_drag_x, root_drag_y), canvas)
-            pixmap = self._finish_canvas(shifted)
-        return pixmap
+            canvas = shifted
+        return self._finish_canvas(canvas)
 
     def _master_expression_file(self, expression: str) -> Path | None:
         """Flat rig (v5): blink/smile variants replace the whole master image."""
@@ -562,6 +570,7 @@ class QtRenderer:
         key = (dx, dy)
         cached = self._head_pixmaps.get(key)
         if cached is not None:
+            self._head_pixmaps.move_to_end(key)
             return cached
 
         base = self._layer_pixmap("eye_base", tracking.base_file)
@@ -576,13 +585,16 @@ class QtRenderer:
             eye_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
             eye_painter.drawPixmap(0, 0, clip)
 
-        composed = self._new_canvas()
+        # Qt detaches the image on first write, preserving the cached base.
+        composed = base.toImage()
         with _painting(composed) as painter:
-            painter.drawPixmap(0, 0, base)
             painter.drawImage(0, 0, moved)
             painter.drawPixmap(0, 0, foreground)
         result = self._finish_canvas(composed)
         self._head_pixmaps[key] = result
+        plate_bytes = result.width() * result.height() * 4
+        while len(self._head_pixmaps) * plate_bytes > _GAZE_BUDGET_BYTES:
+            self._head_pixmaps.popitem(last=False)
         return result
 
     def _head_pixmap(self, snapshot: RenderSnapshot, head_file: Path) -> QPixmap:
@@ -609,6 +621,11 @@ class QtRenderer:
         }.get(snapshot.mouth)
         if mouth_key is None and not snapshot.eyes_closed:
             return base
+        # Only the patches are reusable. Breathing, gaze and the other live
+        # transforms are applied to the plate on every tick in _draw_layer.
+        patch_key = (base.cacheKey(), snapshot.eyes_closed, snapshot.mouth)
+        if self._last_expression is not None and self._last_expression[0] == patch_key:
+            return self._last_expression[1]
         image = base.toImage()
         with _painting(image) as painter:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -623,7 +640,9 @@ class QtRenderer:
                 # feather, keeping the smile/lips intact.
                 key, file = mouth_key
                 painter.drawPixmap(0, 0, self._layer_pixmap(key, file))
-        return QPixmap.fromImage(image)
+        result = QPixmap.fromImage(image)
+        self._last_expression = (patch_key, result)
+        return result
 
     def _draw_layer(
         self,
@@ -635,19 +654,16 @@ class QtRenderer:
         breathe: float,
         breathe_scale: float,
         body_tilt: float,
-        head_file: Path,
+        head_file: Path | None,
         click_squash: float = 1.0,
     ) -> None:
         if layer.name == "head_expression":
-            file = head_file
-        else:
-            file = layer.file
-        if layer.name == "head_expression":
+            assert head_file is not None
             pixmap = self._head_pixmap(snapshot, head_file)
         elif layer.name == "character_master":
             pixmap = self._flat_master_pixmap(snapshot, layer.file)
         else:
-            pixmap = self._layer_pixmap(layer.name, file)
+            pixmap = self._layer_pixmap(layer.name, layer.file)
         # Rotation centre in display px (layer image is the master scaled to
         # the window).
         px = layer.pivot[0] * self._px_scale

@@ -8,7 +8,7 @@ lands inside an active QPainter transaction, which is how one broken image used
 to take the whole process down. Checking up front turns both into a single line
 naming the file.
 
-Qt-only module: it decodes through QPixmap, so it sits beside the GUI adapter
+Qt-only module: it decodes through QImage, so it sits beside the GUI adapter
 and must never be imported by the domain layer.
 
 Decoding is not free — measured at roughly 4 s for this project's 1103 action
@@ -18,10 +18,11 @@ and decode the small set of every-frame assets immediately.
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from typing import Iterable
 
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage
 
 
 def find_broken_assets(
@@ -36,16 +37,16 @@ def find_broken_assets(
     problems: list[tuple[Path, str]] = []
     for path in paths:
         try:
-            size = path.stat().st_size
+            info = path.stat()
         except OSError as exc:
             problems.append((path, f"无法访问（{type(exc).__name__}）"))
             continue
-        if not path.is_file():
+        if not stat.S_ISREG(info.st_mode):
             problems.append((path, "不是普通文件"))
             continue
-        if size == 0:
+        if info.st_size == 0:
             problems.append((path, "文件为 0 字节"))
             continue
-        if decode and QPixmap(str(path)).isNull():
+        if decode and QImage(str(path)).isNull():
             problems.append((path, "无法解码（文件已损坏）"))
     return problems

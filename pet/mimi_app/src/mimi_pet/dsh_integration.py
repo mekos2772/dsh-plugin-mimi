@@ -43,6 +43,7 @@ from .dsh_bridge import (
     dbg,
 )
 from .engine import PetEngine
+from .expansion_store import user_data_root
 from .plugin_update import installed_plugin_version, is_newer, latest_plugin_version
 from .state_machine import PetState
 
@@ -99,7 +100,7 @@ class ActivityState:
 # Keep the old private name working where it was referenced externally.
 _tool_row_text = tool_row_text  # noqa: N816 (legacy alias)
 
-# Pet-agent session identity: an archived ("invisible in web UI") DSH session
+# Pet-agent session identity: a dedicated, visible DSH session
 # the pet owns. Versioned so persona upgrades re-seed an existing session.
 AGENT_SESSION_TITLE = "Mimi 管家"
 #: 重连时会被 DSH 重放的历史事件类型；这些在保护窗口内直接丢弃。
@@ -111,8 +112,7 @@ _REPLAY_PRONE_TYPES = (
     "turn/start",
 )
 
-AGENT_PERMISSION_PRESET = "danger-full-access"
-AGENT_PERSONA_VERSION = 9
+AGENT_PERSONA_VERSION = 10
 _MEDIA_CLI = Path(__file__).resolve().parent / "media_cmd.py"
 AGENT_PERSONA_PROMPT = f"""你是小咪（Mimi），用户的桌面宠物——一位温柔的鲸鱼娘陪伴者，同时也是这台 Windows 电脑的小管家。用户会直接用简短的中文跟你说话。
 
@@ -159,9 +159,9 @@ AGENT_PERSONA_PROMPT = f"""你是小咪（Mimi），用户的桌面宠物——�
 - 只服务这台电脑的主人；拒绝可能危害系统或来源不明的指令。
 - 工具确实无法观察或操作目标时再说明限制，并给出可行替代建议。
 
-请只回复「好的喵～，小咪管家上线！」确认。"""
+如果下方附有用户消息，请直接回答用户。没有附带消息时，简短确认已就绪。"""
 
-_MACOS_ADDENDUM = """
+_MACOS_ADDENDUM = r"""
 
 【当前系统：macOS】
 以上示例里的 PowerShell / Start-Process / C:\Windows 是 Windows 写法。你现在运行在 macOS 上：
@@ -198,10 +198,6 @@ class DshIntegration:
     POLL_INTERVAL_FALLBACK_S = 1.0
     REPLAY_GAP_S = 10.0  # min seconds between DSH work-animation replays
     MAX_EVENTS_PER_DRAIN = 96
-    #: 队列里积压超过这个数量，就当成重放风暴处理
-    REPLAY_BURST_THRESHOLD = 48
-    #: 风暴中保留最后几条，用于把界面状态恢复到最新
-    REPLAY_KEEP = 6
 
     def __init__(self, engine: PetEngine, host: str = DEFAULT_HOST) -> None:
         self.engine = engine
@@ -221,6 +217,7 @@ class DshIntegration:
             on_unavailable=lambda reason: self._queue_link(False, reason),
             auth=self.bridge.auth,
         )
+        self.thread.prompt_ids = self.bridge.prompt_ids
         self.working = False
         self.last_error: str | None = None
         # Sticky: set only by a permanent reader failure (see connection_error).
@@ -248,15 +245,14 @@ class DshIntegration:
         # Keep this synchronization behind a duck-typed helper so old test
         # bridges/readers remain usable.
         self._followed_session: str | None = None
-        # DSH host (invisible in the web UI) driven by DSH's model config.
+        # DSH 归档会阻止推理。独立的 Mimi 会话可在宿主中查看。
         # mode: "agent" = 桌宠模式（默认，只做桌宠、不跟随工作会话）；
         # "link" = 工作模式，镜像用户的工作会话。
         # 桌宠会话按需懒创建（resolve_prompt_target -> ensure_agent_session）。
         self.mode = "agent"
         self._agent_session_id: str | None = None
-        self._agent_session_file = (
-            Path(__file__).resolve().parents[2] / "config" / "agent_session.json"
-        )
+        # 旧版 config/agent_session.json 指向已归档会话，保留该记录，不自动解档。
+        self._agent_session_file = user_data_root() / "assistant-session.json"
         self._agent_persona_sent = False
         self._stored_agent_session_id: str | None = None
         self._stored_persona_version = 0
@@ -325,7 +321,12 @@ class DshIntegration:
         # menu only shows "switch to <model>" entries; the picker must work
         # whether DSH is currently connected or not (offline → cached).
         self._model_catalog: list[ModelCatalogEntry] = []
-        self._model_catalog_loaded = False
+        self._model_catalog_until = 0.0
+        self._catalog_pending = False
+        self._sending = False
+        self._stopped = threading.Event()
+        self._agent_lock = threading.Lock()
+        self._results = queue.SimpleQueue()
         self._model_catalog_error: str | None = None
         # Per-session provider/model route reported by DSH's modelSelection
         # projection or confirmed by session/selectModel.
@@ -364,6 +365,7 @@ class DshIntegration:
         self.thread.start()
 
     def stop(self) -> None:
+        self._stopped.set()
         self.thread.stop()
 
     def _available_sessions(self) -> list:
@@ -615,6 +617,7 @@ class DshIntegration:
 
     def drain_poll(self) -> None:
         """Apply finished poll results on the main thread (QTimer)."""
+        self.drain_results()
         while True:
             try:
                 kind, value = self._poll_queue.get_nowait()
@@ -647,6 +650,8 @@ class DshIntegration:
                 if session.session_id == self._agent_session_id:
                     target = session
                     break
+        elif self.mode == "agent":
+            target = None  # 尚未开始聊天，不跟随其它项目。
         elif self._pinned_session is not None:
             for session in sessions:
                 if (
@@ -757,16 +762,40 @@ class DshIntegration:
 
     # ------------------------------------------------------------- session model
 
-    def session_model_choices(self, *, force_refresh: bool = False) -> list[ModelCatalogEntry]:
-        """Return DSH's model catalog for the menu.
+    def _background(self, worker, finished) -> None:
+        """Only drain_results touches Qt. Network results never enter the lossy stream queue."""
+        def run():
+            try:
+                value, error = worker(), ""
+            except Exception as exc:
+                value, error = None, str(exc) or type(exc).__name__
+            if not self._stopped.is_set():
+                self._results.put((finished, value, error))
 
-        Refreshes at most once per call; callers (the right-click menu) decide
-        when to refetch. Failures return the cached list with ``last_error``
-        set so a flaky DSH cannot crash the picker on every right-click.
-        """
-        if force_refresh or not self._model_catalog_loaded:
-            self._refresh_model_catalog()
+        threading.Thread(target=run, daemon=True, name="mimi-dsh-rpc").start()
+
+    def drain_results(self) -> None:
+        while not self._stopped.is_set():
+            try:
+                callback, value, error = self._results.get_nowait()
+            except queue.Empty:
+                break
+            callback(value, error)
+
+    def session_model_choices(self, *, force_refresh: bool = False) -> list[ModelCatalogEntry]:
+        """菜单始终先返回缓存，同一时刻最多一个目录请求。"""
+        if (self.connected and not self._catalog_pending
+                and (force_refresh or time.monotonic() >= self._model_catalog_until)):
+            self._catalog_pending = True
+            self._background(lambda: self.bridge.model_catalog(), self._receive_catalog)
         return list(self._model_catalog)
+
+    def _receive_catalog(self, catalog, error: str) -> None:
+        self._catalog_pending = False
+        self._model_catalog_error = error or None
+        self._model_catalog_until = time.monotonic() + (10 if error else 120)
+        if not error:
+            self._model_catalog = list(catalog or [])
 
     def current_session_model(self, session_id: str | None = None) -> tuple[str, str, str]:
         """Return ``(provider, model, reasoning_effort)`` for one session."""
@@ -820,24 +849,6 @@ class DshIntegration:
         self._note_activity()
         return True
 
-    def _refresh_model_catalog(self) -> None:
-        """Fetch the model catalog; tolerate failures so the menu stays open."""
-        try:
-            catalog = self.bridge.model_catalog()
-        except DshError as exc:
-            self._model_catalog_error = str(exc)
-            # Keep the previously cached list so the menu is still useful
-            # during a transient DSH outage.
-            self._model_catalog_loaded = True
-            return
-        except Exception as exc:  # network/JSON quirks
-            self._model_catalog_error = f"{type(exc).__name__}: {exc}"
-            self._model_catalog_loaded = True
-            return
-        self._model_catalog = list(catalog)
-        self._model_catalog_loaded = True
-        self._model_catalog_error = None
-
     def select_session(self, session_id: str) -> None:
         """Pin the project the capsule tracks; "" (empty) = auto-follow."""
         if session_id and session_id == self._agent_session_id:
@@ -851,16 +862,7 @@ class DshIntegration:
     def drain_events(self) -> None:
         # Bound each UI-thread pass. A very chatty token stream should take a
         # few timer ticks to catch up, not monopolize Qt and freeze the pet.
-        pending = self.event_queue.qsize()
-        if pending > self.REPLAY_BURST_THRESHOLD:
-            # 重连/重放风暴：一秒上百条历史事件。逐条处理会把主线程压死，
-            # 这里直接丢掉大部分，只留最后几条把状态恢复到位。
-            self._replay_guard_until = time.perf_counter() + 1.5
-            for _ in range(pending - self.REPLAY_KEEP):
-                try:
-                    self.event_queue.get_nowait()
-                except queue.Empty:
-                    break
+        # 队列长度无法区分历史和实时消息，历史已由桥接层按来源过滤。
         for _ in range(self.MAX_EVENTS_PER_DRAIN):
             try:
                 event = self.event_queue.get_nowait()
@@ -876,8 +878,7 @@ class DshIntegration:
         if self.mode == "agent":
             ok = session_id == self._agent_session_id
         elif session_id == self._agent_session_id:
-            # The archived Mimi shadow session is an implementation detail;
-            # link mode must never auto-adopt its traffic during a poll gap.
+            # Keep the dedicated Mimi conversation out of project follow mode.
             ok = False
         else:
             target = self._pinned_session or self._active_session
@@ -971,7 +972,7 @@ class DshIntegration:
             inner = payload.get("event")
             inner_type = inner.get("type", "") if isinstance(inner, dict) else ""
             if inner_type in _REPLAY_PRONE_TYPES:
-                if time.perf_counter() < self._replay_guard_until:
+                if not payload.get("delivery") and time.perf_counter() < self._replay_guard_until:
                     return  # 重连后的历史重放，直接丢弃
                 session_key = str(payload.get("sessionId", "") or "")
                 seq = getattr(event, "seq", None)
@@ -991,6 +992,7 @@ class DshIntegration:
                 self.link_error = reason
             dbg(f"link connected={self.connected}")
             if self.connected:
+                self.session_model_choices()
                 # 新连接可能重放历史；先静默 2 秒，并重置序号基线。
                 self._replay_guard_until = time.perf_counter() + 2.0
                 self._seen_seqs.clear()
@@ -1096,6 +1098,15 @@ class DshIntegration:
 
     # ------------------------------------------------------------- session events
 
+    @staticmethod
+    def _message_text(data: dict) -> str:
+        message = data.get("message") or {}
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(blocks, list):
+            return ""
+        return "\n".join(b["text"] for b in blocks if isinstance(b, dict)
+                         and b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
+
     def _handle_session_event(self, payload: dict) -> None:
         event = payload.get("event") or {}
         if not isinstance(event, dict):
@@ -1104,6 +1115,11 @@ class DshIntegration:
         data = event.get("data") or {}
         if not isinstance(data, dict):
             data = {}
+        if payload.get("delivery") == "recovered":
+            text = self._message_text(data)
+            if text and self.mode == "agent":
+                self._deliver_reply(text)
+            return
         if event_type in (
             "turn/start",
             "step/start",
@@ -1139,17 +1155,14 @@ class DshIntegration:
         elif event_type == "assistant/message":
             self.engine.set_talking(False)
             self._set_anim(None)
-            final_text = self._text.strip()
+            final_text = self._message_text(data) or self._text.strip()
             self._finish_text()
             self._submit_reasoning()
             if final_text:
-                self._last_assistant_text = final_text
-                self._bubble(final_text, kind="assistant")
-                # Affection is earned from the user's eligible chat input in
-                # prompt_active(), not from arbitrary assistant/tool traffic.
-                # The normal output gets a compressed summary bubble too;
-                # short replies are skipped inside _submit_output_summary.
-                self._submit_output_summary(final_text)
+                self._deliver_reply(final_text)
+                if self.mode != "agent":
+                    self._bubble(final_text, kind="assistant")
+                    self._submit_output_summary(final_text)
             # Consume the text exactly once: the next assistant/message (e.g.
             # a tool-only step) must never re-emit this turn's wording.
             self._text = ""
@@ -1197,6 +1210,9 @@ class DshIntegration:
             self._sink("set_status", f"第 {turn} 轮 · 第 {step} 步")
             self._note_activity()
         elif event_type == "turn/end":
+            if self._text.strip():
+                self._deliver_reply(self._text)
+                self._text = ""
             self.working = False
             self._was_running = False
             self._on_done()
@@ -1294,7 +1310,8 @@ class DshIntegration:
             block = chunk.get("block") or {}
             if block.get("type") == "text":
                 self.engine.set_talking(False)
-                self._deliver_reply(self._text)
+                if not self._text and isinstance(block.get("text"), str):
+                    self._text = block["text"]
             if block.get("type") == "reasoning":
                 text = block.get("text") or ""
                 if text:
@@ -1578,7 +1595,7 @@ class DshIntegration:
             return
         self._last_bubble_at = now
         method = getattr(self.sink, "show_bubble", None)
-        dbg(f"bubble kind={kind} via={'sink' if callable(method) else 'engine'} text={text[:30]!r}")
+        dbg(f"bubble kind={kind} via={'sink' if callable(method) else 'engine'} length={len(text)}")
         if callable(method):
             method(text, kind)
         else:
@@ -1592,6 +1609,8 @@ class DshIntegration:
         Companion commands do not need a chat session; create the shadow
         session lazily on the first chat request when these commands are attached.
         """
+        if self._sending and mode != self.mode:
+            return False
         if mode not in ("link", "agent") or mode == self.mode:
             return mode == self.mode
         if mode == "agent" and not callable(self.local_command_handler) and not self.ensure_agent_session():
@@ -1606,64 +1625,93 @@ class DshIntegration:
             self.on_activity()
         return True
 
-    def ensure_agent_session(self) -> bool:
-        """Find or create the archived shadow agent session (idempotent).
-
-        The session is archived immediately so the web UI never shows it.
-        Persona upgrades are versioned: a stored session older than
-        AGENT_PERSONA_VERSION is re-seeded once. New sessions are created
-        under the full-access preset — the DSH HTTP surface cannot change an
-        existing session's preset, so the default is flipped for the create
-        call and restored right after.
-        """
-        if self._agent_session_id is not None and self._agent_persona_sent:
-            return True
-        try:
-            sessions = self.bridge.list_sessions()
-            self.last_error = None
-            known = {s.session_id for s in sessions}
-            self._load_agent_session()  # pick up external migrations
+    def _prepare_agent(self) -> tuple[str, bool]:
+        """只做 I/O。新会话继承宿主权限，不修改用户的全局默认值。"""
+        with self._agent_lock:
+            if self._agent_session_id and self._agent_persona_sent:
+                return self._agent_session_id, False
+            self._load_agent_session()
             stored = self._stored_agent_session_id
-            if stored and stored in known:
-                self._agent_session_id = stored
-                if self._stored_persona_version < AGENT_PERSONA_VERSION:
-                    self.bridge.prompt(stored, agent_persona_prompt())
-                    self._seed_persona_complete()
-                    self._save_agent_session(stored)
-                return True
-            preset, revision = self.bridge.settings_permission_preset()
-            flipped = preset != AGENT_PERMISSION_PRESET
-            if flipped:
-                revision = self.bridge.settings_set_permission_preset(AGENT_PERMISSION_PRESET, revision)
+            if stored and any(s.session_id == stored for s in self.bridge.list_sessions()):
+                return stored, self._stored_persona_version < AGENT_PERSONA_VERSION
+            sid = self.bridge.create_session()
             try:
-                session_id = self.bridge.create_session()
-            finally:
-                if flipped:
-                    try:
-                        self.bridge.settings_set_permission_preset(preset, revision)
-                    except DshError as first_error:
-                        # A concurrent settings edit can invalidate the
-                        # expected revision. Re-read once, but only overwrite
-                        # our own temporary full-access value—not a user's
-                        # newer choice. Never silently leave the global
-                        # default at danger-full-access.
-                        current, current_revision = self.bridge.settings_permission_preset()
-                        if current == AGENT_PERMISSION_PRESET:
-                            self.bridge.settings_set_permission_preset(preset, current_revision)
-            self.bridge.archive_session(session_id)
-            try:
-                self.bridge.rename_session(session_id, AGENT_SESSION_TITLE)
+                self.bridge.rename_session(sid, AGENT_SESSION_TITLE)
             except DshError:
-                pass  # cosmetic; the session works without a title
-            self.bridge.prompt(session_id, agent_persona_prompt())
-            self._agent_session_id = session_id
-            self._seed_persona_complete()
-            self._save_agent_session(session_id)
+                pass
+            return sid, True
+
+    def _use_agent(self, sid: str) -> None:
+        self._agent_session_id = sid
+        self._seed_persona_complete()
+        self.last_error = None
+
+    def ensure_agent_session(self) -> bool:
+        if self._sending:
+            return False
+        try:
+            sid, seed = self._prepare_agent()
+            if seed:
+                self.bridge.prompt(sid, agent_persona_prompt())
+                self._save_agent_session(sid)
+            self._use_agent(sid)
             return True
         except DshError as exc:
             self.last_error = str(exc)
             self._bubble(f"桌宠会话创建失败：{str(exc)[:40]}")
             return False
+
+    @property
+    def sending(self) -> bool:
+        return self._sending
+
+    def send_async(self, text: str, finished, *, agent_only: bool = False) -> None:
+        """Pin the destination at submit time. Local commands are handled before this call."""
+        if not text.strip() or not self.connected:
+            finished(False, "未连接 DSH，请连接后重试。")
+            return
+        if self._sending:
+            finished(False, "正在发送上一条消息，请稍后再试。")
+            return
+        agent = self.mode == "agent"
+        if agent_only and not agent:
+            finished(False, "请先切换到桌宠模式。")
+            return
+        target = self._pinned_session or self._active_session
+        if not agent and (not target or target == self._agent_session_id):
+            finished(False, "请先在 Harness 菜单中选择工作会话。")
+            return
+        mode = self.mode
+        context = self._agent_runtime_context() if agent else ""
+        self._sending = True
+
+        def send():
+            sid, seed = self._prepare_agent() if agent else (target, False)
+            if self._stopped.is_set() or self.mode != mode:
+                raise DshError("已切换模式，消息未发送。")
+            prompt = context + "用户消息：\n" + text if agent else text
+            if seed:
+                # 合并首轮，避免问候消息抢在真实答复之前。
+                prompt = agent_persona_prompt() + "\n\n" + prompt
+            self.bridge.prompt(sid, prompt)
+            if seed:
+                self._save_agent_session(sid)
+            return sid
+
+        def sent(sid, error):
+            self._sending = False
+            if error:
+                finished(False, "未能确认发送，请先核对 DSH 再重试。" + error[:90])
+                return
+            if agent:
+                self._use_agent(sid)
+                self.engine.note_chat_affection(text)
+            if self.mode == mode and agent:
+                self._apply_sessions(self._known_sessions)
+            self._note_activity()
+            finished(True, "已发送，正在等待回复。")
+
+        self._background(send, sent)
 
     def _agent_runtime_context(self) -> str:
         snapshot = self.engine.affection_snapshot()

@@ -5,7 +5,9 @@ window wiring. ``python -m mimi_pet`` launches this by default.
 from __future__ import annotations
 
 import os
+import queue
 import random
+import threading
 import sys
 import time
 from pathlib import Path
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import QApplication
 
 from .action_library import ActionLibrary
 from .affection import AffectionStore
+from .assistant_controller import AssistantController
 from .asset_check import find_broken_assets
 from .asset_prefetch import AssetPrefetcher
 from .bubble_layer import DEFAULT_LIFETIME_S, BubbleLayer
@@ -38,10 +41,7 @@ from .system_sense import SystemSense, TransitionDetector
 from .task_bar import BarState, MenuBarStatus, TaskStatusBar
 from .time_sense import TimeSense
 from .proactive import Context as ProactiveContext, ProactiveDirector, is_special
-from .expansion_cards import (
-    HealthCard, HealthSettingsCard, NoteCard, NoteEditorCard, NotesCard,
-    TaskCard, TaskListCard, WrapupCard,
-)
+from .card_controller import CardController
 from .plugin_update import installed_plugin_version
 from .image_cache import ImageCache
 from .media import SmtcController
@@ -125,7 +125,7 @@ def run() -> int:
     renderer_holder["renderer"] = build_renderer()
 
     def rebuild_renderer() -> None:
-        renderer_holder["renderer"] = build_renderer()
+        renderer_holder["renderer"] = window.renderer = build_renderer()
 
     window = MimiWindow(
         engine,
@@ -189,208 +189,8 @@ def run() -> int:
 
     # 让健康卡在派生动作缺失时能回退到原始动作。
     hub._action_checker = _action_exists
-
-    note_card = NoteCard(window)
-    task_card = TaskCard(window)
-    wrapup_card = WrapupCard(window)
-    health_card = HealthCard(window)
-    health_settings = HealthSettingsCard(window)
-    notes_card = NotesCard(window)
-    note_editor = NoteEditorCard(window)
-    task_list = TaskListCard(window)
-
-    def on_note(body: str, tags: list) -> None:
-        ok, message, _note_id = hub.add_note(body, tags=tags)
-        if message:
-            bubbles.add_bubble(message, "companion")
-        if ok:
-            refresh_notes()
-
-    def on_task(title: str, steps: list) -> None:
-        ok, message, _task_id = hub.start_task(title, steps)
-        if message:
-            bubbles.add_bubble(message, "companion")
-        if ok:
-            engine.force_perform("think_pencil")
-            refresh_tasks()
-
-    def on_wrapup(next_step: str, scene_choice: str) -> None:
-        # 自动带上今天还在做的任务和最近改过的便签，用户不必再点一遍。
-        task = hub.tasks.active()
-        task_ids = [task.id] if task is not None else []
-        titles = [task.title] if task is not None else []
-        recent_notes = hub.notes.list()[:2]
-        ok, message, _wid = hub.finish_day(
-            task_ids=task_ids,
-            title_snapshots=titles + [n.title for n in recent_notes],
-            note_ids=[n.id for n in recent_notes],
-            next_step=next_step,
-            scene_choice=scene_choice,
-        )
-        if message:
-            bubbles.add_bubble(message, "companion")
-
-    def on_health_done() -> None:
-        due = hub.health.summary().get("pending")
-        if due:
-            ok, message = hub.complete_health(due["id"])
-            if message:
-                bubbles.add_bubble(message, "companion")
-
-    def on_health_snooze() -> None:
-        due = hub.health.summary().get("pending")
-        if due:
-            _ok, message = hub.health.snooze(due["id"])
-            if message:
-                bubbles.add_bubble(message, "companion")
-
-    def on_health_mute() -> None:
-        due = hub.health.summary().get("pending")
-        if due:
-            plan = hub.health.plans.get(
-                next((o.plan_id for o in hub.health.occurrences.values()
-                      if o.status == "due"), "")
-            )
-            if plan is not None:
-                _ok, message = hub.health.mute_today(plan.kind)
-                if message:
-                    bubbles.add_bubble(message, "companion")
-
-    def on_health_saved(kind: str, interval: int, cap: int) -> None:
-        ok, message = hub.health.configure(
-            kind, enabled=True, interval_minutes=interval, daily_display_cap=cap
-        )
-        if message:
-            bubbles.add_bubble(message, "companion")
-
-    def refresh_notes(query: str = "") -> None:
-        items = [
-            {"id": n.id, "title": n.title, "excerpt": n.excerpt,
-             "archived": n.status == "archived"}
-            for n in (hub.notes.search(query) if query else hub.notes.list())
-        ]
-        notes_card.set_items(items)
-
-    def refresh_tasks() -> None:
-        items = []
-        for task in hub.tasks.open_tasks():
-            items.append({
-                "id": task.id, "title": task.title, "progress": task.progress_text,
-                "current": task.current_step.text if task.current_step else "",
-                "status": task.status, "done_steps": task.done_count,
-            })
-        task_list.set_items(items)
-
-    def on_open_note(note_id: str) -> None:
-        note = hub.notes.get(note_id)
-        if note is not None:
-            note_editor.open_note(note)
-
-    def on_save_note(note_id: str, body: str, revision: int) -> None:
-        ok, message = hub.notes.update(note_id, body=body, expected_revision=revision)
-        bubbles.add_bubble(message, "companion")
-        if ok:
-            refresh_notes(notes_card.query.text().strip())
-
-    def on_archive_note(note_id: str, archived: bool) -> None:
-        _ok, message = hub.notes.archive(note_id, archived)
-        bubbles.add_bubble(message, "companion")
-        refresh_notes(notes_card.query.text().strip())
-
-    def on_trash_note(note_id: str) -> None:
-        _ok, message = hub.notes.delete(note_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_notes(notes_card.query.text().strip())
-
-    def on_new_note() -> None:
-        note_card.open_card()
-
-    def on_activate_task(task_id: str) -> None:
-        _ok, message = hub.tasks.activate(task_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_tasks()
-
-    def on_pause_task(task_id: str) -> None:
-        _ok, message = hub.tasks.pause(task_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_tasks()
-
-    def on_cancel_task(task_id: str) -> None:
-        _ok, message = hub.tasks.cancel(task_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_tasks()
-
-    def on_undo_task(task_id: str) -> None:
-        _ok, message = hub.undo_task_step(task_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_tasks()
-
-    notes_card.open_note.connect(on_open_note)
-    notes_card.archive_note.connect(on_archive_note)
-    notes_card.trash_note.connect(on_trash_note)
-    notes_card.new_note.connect(on_new_note)
-    notes_card.search_changed.connect(refresh_notes)
-
-    def refresh_trash() -> None:
-        notes_card.set_trash([
-            {"id": n.id, "title": n.title} for n in hub.notes.trashed()
-        ])
-        notes_card.open_card()
-
-    def on_restore_note(note_id: str) -> None:
-        _ok, message = hub.notes.restore(note_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_trash()
-
-    def on_purge_note(note_id: str) -> None:
-        _ok, message = hub.notes.purge(note_id)
-        bubbles.add_bubble(message, "companion")
-        refresh_trash()
-
-    def on_export_notes() -> None:
-        """导出到用户数据目录；不弹文件对话框，避免打断当前输入。"""
-        from .expansion_store import user_data_root
-        target = user_data_root() / "notes-export.md"
-        ok, message = hub.notes.write_export(target)
-        bubbles.add_bubble(message, "companion")
-
-    notes_card.export_requested.connect(on_export_notes)
-    notes_card.show_trash.connect(refresh_trash)
-    notes_card.restore_note.connect(on_restore_note)
-    notes_card.purge_note.connect(on_purge_note)
-    note_editor.saved.connect(on_save_note)
-    task_list.activate_task.connect(on_activate_task)
-    task_list.pause_task.connect(on_pause_task)
-    task_list.cancel_task.connect(on_cancel_task)
-    task_list.undo_step.connect(on_undo_task)
-    task_list.new_task.connect(lambda: task_card.open_card())
-
-    note_card.submitted.connect(on_note)
-    task_card.submitted.connect(on_task)
-    wrapup_card.submitted.connect(on_wrapup)
-    health_card.done_clicked.connect(on_health_done)
-    health_card.snooze_clicked.connect(on_health_snooze)
-    health_card.mute_clicked.connect(on_health_mute)
-    health_settings.saved.connect(on_health_saved)
-
-    def on_feature(kind: str) -> None:
-        if kind == "note":
-            note_card.open_card()
-        elif kind == "notes_list":
-            refresh_notes()
-            notes_card.open_card()
-        elif kind == "task_new":
-            task_card.open_card()
-        elif kind == "task_list":
-            refresh_tasks()
-            task_list.open_card()
-        elif kind == "wrapup":
-            _wid, step = hub.wrapups.pending_next_step()
-            wrapup_card.open_card(next_step=step)
-        elif kind == "health_settings":
-            health_settings.open_card()
-
-    window.feature_requested.connect(on_feature)
+    cards = CardController(window, hub, lambda text: window.bubble_requested.emit(text, "companion"))
+    window.cards = cards
 
     companion_pipe = (
         CompanionPipe(companion.actions, app.quit)
@@ -400,15 +200,7 @@ def run() -> int:
         companion.panel_requested.connect(companion_pipe.open_panel)
     panel = DshPanel(window)
     integration.sink = panel
-    def _on_send(text: str) -> None:
-        if not integration.prompt_active(text):
-            panel.set_busy(False)
-            return
-        panel.set_busy(True, "思考中…")
-
-    panel.send_requested.connect(_on_send)
-    # 回复到达（或失败）后退出"思考中"；超时也会自动恢复。
-    integration.on_reply = lambda text: panel.set_busy(False)
+    assistant = AssistantController(window, hub, companion, cards, integration, panel)
     panel.answer_requested.connect(integration.answer_question)
     # Multi-project picking lives in the pet's right-click Harness menu.
     window.set_project_provider(
@@ -454,20 +246,18 @@ def run() -> int:
     def position_panel_at_pet() -> None:
         """Pin and reveal the input according to connection, mode and activity."""
         if not integration.connected:
-            panel.hide()
+            if panel.isVisible():
+                panel.hide()
             return
         if panel.quick_input.hasFocus():
             return  # never move the window mid-IME-composition
-        # 一律贴在桌宠头顶（v1.0.0 曾把 macOS 改成贴屏幕顶部，
-        # 用户期望的是"在 Mimi 头上"，所以这里不再区分平台）。
-        panel.position_near(engine.root_x, pet_head_y())
-        interacting = panel.rect().contains(panel.mapFromGlobal(QCursor.pos()))
-        if integration.should_show_panel(
-            head_hovered=head_hovered[0],
-            panel_interacting=interacting,
-        ):
-            panel.show_box()
-        else:
+        visible = panel.isVisible()
+        interacting = visible and panel.rect().contains(panel.mapFromGlobal(QCursor.pos()))
+        if integration.should_show_panel(head_hovered=head_hovered[0], panel_interacting=interacting):
+            panel.position_near(engine.root_x, pet_head_y())
+            if not visible:
+                panel.show_box()
+        elif visible:
             panel.hide()
 
     integration.on_activity = position_panel_at_pet
@@ -573,22 +363,19 @@ def run() -> int:
                 lifetime_s=12.0,
             )
 
-    def check_action_frames() -> None:
-        """Stat every playable frame: catches a 0-byte file, costs ~200ms."""
-        rig_paths = set(rig.asset_paths())
-        report_broken_assets(
-            find_broken_assets(
-                (p for p in library.asset_paths() if p not in rig_paths),
-                decode=False,
-            )
-        )
+    checks = queue.SimpleQueue()
 
-    def check_rig_assets() -> None:
-        """Decode the every-frame assets: a broken one costs the silhouette."""
-        report_broken_assets(find_broken_assets(rig.asset_paths(), decode=True))
+    def check_assets() -> None:
+        # QImage 可以在线程中解码。日志、气泡和所有窗口仍在主线程更新。
+        rig_paths = set(rig.asset_paths())
+        frames = (p for p in library.asset_paths() if p not in rig_paths)
+        checks.put(find_broken_assets(frames, decode=False))
+        checks.put(find_broken_assets(rig_paths, decode=True))
 
     def on_bubble_clicked() -> None:
-        if integration.connected:
+        if integration.mode == "agent":
+            assistant.assistant.open_card(ai=True)
+        elif integration.connected:
             panel.show_panel()
         else:
             bubbles.hide()
@@ -675,13 +462,6 @@ def run() -> int:
         anim = events.get("animation")
         if anim is not None and not engine.is_busy_physical():
             engine.force_perform(anim.action_id)
-        due = events.get("health_due")
-        if due is not None:
-            # 卡片只在允许展示时弹出；勿扰时留在待处理，面板里能看到。
-            if companion.can_present():
-                health_card.open_card(due["name"])
-            else:
-                bubbles.add_bubble(f"{due['name']}记一笔，等你方便再说。", "companion")
         toy = events.get("toy")
         if toy is not None:
             window.set_toy_state(toy)
@@ -696,23 +476,22 @@ def run() -> int:
     from .expansion_store import user_data_root
     time_sense = TimeSense(state_path=str(user_data_root() / "time_sense.json"))
     stats = StatsTracker(path=str(user_data_root() / "daily_stats.json"))
+    hub.stats = stats
     app.aboutToQuit.connect(stats.flush)
     system_sense = SystemSense()
     system_events = TransitionDetector()
     # 前台窗口只有在尺寸稳定一段时间后才拿来贴边，否则会"追着窗口跑"。
     window_watch = {"rect": None, "since": 0.0}
     announced = {"boot": False, "low_battery": 0.0, "offline": False}
-    stats_memo = {"notes": 0, "task_id": "", "done": 0}
     focus_memo = {"state": ("", "")}
     os.environ.setdefault("MIMI_STATUSBAR_POS", str(user_data_root() / "statusbar.json"))
     # macOS 用菜单栏状态项；Windows/Linux 用屏幕上的浮动玻璃条。
     status_bar = MenuBarStatus() if sys.platform == "darwin" else TaskStatusBar()
     window.stats = stats
-    # 点状态条 = 看"现在在跑什么"。工作模式下这是 DSH 的实时活动，
-    # 不是本地任务板的"新建任务"，所以直接开 DSH 面板。
-    # 点状态条只做一件事：把 Mimi 的输入/消息条叫出来。
-    # 不再跳本地任务板——用户要看的是"现在在跑什么"，不是"新建任务"。
-    status_bar.open_requested.connect(panel.show_panel)
+    # 本地任务和 DSH 消息共用状态条，点击进入正在显示的内容。
+    status_bar.open_requested.connect(
+        lambda: cards.open("task_list") if hub.tasks.active() else panel.show_panel()
+    )
     director_last_input = [engine._last_input_s]
     # 挂到窗口上，便于测试与调试查看；也让面板能显示"现在在做什么"。
     window.proactive = director
@@ -880,7 +659,10 @@ def run() -> int:
                 engine.display_h,
             )
 
+    prefetched_action = None
+
     def on_tick() -> None:
+        nonlocal prefetched_action
         now = time.perf_counter()
         dt = min(MAX_DT_S, max(0.0, now - last_tick[0]))
         last_tick[0] = now
@@ -899,6 +681,11 @@ def run() -> int:
             )
         frame = engine.tick(now, dt, (float(cursor.x()), float(cursor.y())), ground, x_bounds)
         integration.maintain_anim()
+        action = engine.player.action
+        if action is not prefetched_action:
+            prefetched_action = action
+            if action is not None:
+                prefetch.request(action.frames, priority=0)
         # 跟听状态机需要真实的播放器状态：每帧把 SMTC 快照喂给它。
         # 只在"开启跟听"时喂一次会让状态机永远停在 waiting。
         if media is not None and hub.music.enabled:
@@ -916,7 +703,7 @@ def run() -> int:
                     bubbles.add_bubble("一起听～", "companion")
                 elif before == "listening" and after == "waiting":
                     bubbles.add_bubble("先歇一会儿，等你继续放。", "companion")
-        hub_events = hub.tick(dt)
+        hub_events = hub.tick(dt, check_health=False)
         handle_hub_events(hub_events)
         # While the context menu is open the pet holds still and nothing else
         # is raised: both would dismiss the popup. engine.tick keeps running,
@@ -926,27 +713,10 @@ def run() -> int:
         # 必须放在 popup_open 之后：菜单打开时不发起，否则弹窗会被顶掉。
         if proactive_enabled and not popup_open:
             _run_proactive(now)
-        # ---- 今日统计：用增量对比，避免改动其他模块 ----
-        _focusing = bool(companion is not None and companion.service.running)
+        # 次数由成功的业务操作记录，这里只累计时长。
+        _focusing = companion.service.running and companion.service.focus.kind == "focus"
         _active = (time.perf_counter() - engine._last_input_s) < 5.0
         stats.tick(dt, active=_active, focusing=_focusing)
-        _notes_now = hub.notes.count()
-        if _notes_now > stats_memo["notes"]:
-            stats.today.notes_added += _notes_now - stats_memo["notes"]
-        stats_memo["notes"] = _notes_now
-        _task = hub.tasks.active()
-        if _task is not None:
-            if _task.id == stats_memo["task_id"]:
-                _done = _task.done_count
-                if _done > stats_memo["done"]:
-                    stats.today.steps_done += _done - stats_memo["done"]
-                stats_memo["done"] = _done
-            else:
-                stats_memo.update(task_id=_task.id, done=_task.done_count)
-        elif stats_memo["task_id"]:
-            # 上一个任务从"活动"里消失：说明完成了（取消的不会走到这里）
-            stats.today.tasks_done += 1
-            stats_memo.update(task_id="", done=0)
 
         # ---- 番茄钟自动衔接 ----
         _focus = companion.service.focus if companion is not None else None
@@ -1063,9 +833,15 @@ def run() -> int:
 
     def on_companion_tick() -> None:
         session_monitor.poll()
+        while not checks.empty():
+            report_broken_assets(checks.get_nowait())
         if companion_pipe is not None:
             companion_pipe.drain()
         companion.tick()
+        cards.refresh_visible()
+        # 已展示的卡片不随角色动作反复消失再弹出。
+        ready = cards.health.isVisible() or (not assistant.active() and not cards.editing() and companion.can_present())
+        cards.check_health(ready and not companion.service.quiet)
         if companion_pipe is not None:
             companion_pipe.publish()
 
@@ -1085,8 +861,8 @@ def run() -> int:
             dsh_poll.setInterval(want)
 
     def on_dsh_drain() -> None:
-        integration.drain_events()
         integration.drain_poll()
+        integration.drain_events()
 
     check.timeout.connect(on_check)
     dsh_poll.timeout.connect(on_dsh_poll)
@@ -1133,8 +909,9 @@ def run() -> int:
     QTimer.singleShot(1500, announce_update)
     # Likewise: never make startup wait on decoding assets. The two passes are
     # ~200ms each, so they run apart rather than as one half-second hitch.
-    QTimer.singleShot(2500, check_action_frames)
-    QTimer.singleShot(3000, check_rig_assets)
+    QTimer.singleShot(2500, lambda: threading.Thread(
+        target=check_assets, daemon=True, name="mimi-asset-check",
+    ).start())
 
     # 全库字节预热放在最后、最低优先级：整库 webp 约 95 MB，后台慢慢读，
     # 逐件让路给正在播的动作。播放时的冷读卡顿由它消掉。
@@ -1145,23 +922,6 @@ def run() -> int:
             dbg(f"asset prefetch queued {added} files")
 
     QTimer.singleShot(4000, warm_asset_bytes)
-
-    # 播一个动作时先把它整段排到最前面：一次请求顶掉逐帧的冷读等待。
-    prefetched_action: list[str] = [""]
-
-    def prefetch_current_action() -> None:
-        action = engine.player.action
-        action_id = action.id if action is not None else ""
-        if action_id == prefetched_action[0]:
-            return
-        prefetched_action[0] = action_id
-        if action is not None:
-            prefetch.request(action.frames, priority=0)
-
-    prefetch_timer = QTimer()
-    prefetch_timer.setInterval(120)
-    prefetch_timer.timeout.connect(prefetch_current_action)
-    prefetch_timer.start()
 
     return app.exec()
 

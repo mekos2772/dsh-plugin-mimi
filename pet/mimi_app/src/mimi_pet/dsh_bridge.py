@@ -27,6 +27,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
 from typing import Any, Callable
@@ -196,6 +197,7 @@ class DshBridge:
         self._counter = 0
         self._counter_lock = threading.Lock()
         self.timezone = os.environ.get("MIMI_TZ") or _local_timezone()
+        self.prompt_ids = deque(maxlen=32)
         self.auth_url = auth_url if auth_url is not None else os.environ.get("MIMI_DSH_AUTH_URL", "")
         self._auth = _DshAuth(self.auth_url, timeout)
 
@@ -319,9 +321,11 @@ class DshBridge:
         return sessions
 
     def prompt(self, session_id: str, text: str) -> Any:
+        request_id = f"mimi-prompt-{uuid.uuid4().hex}"
+        self.prompt_ids.append(request_id)
         payload = {
             "request": {
-                "requestId": f"mimi-prompt-{uuid.uuid4().hex}",
+                "requestId": request_id,
                 "sessionId": session_id,
                 "mode": "queue",
                 "content": [{"type": "text", "text": text}],
@@ -525,6 +529,7 @@ class DshEventThread:
         self._desired_sessions: set[str] = set()
         self._client_id = ""
         self._seen_sequences: dict[str, set[int]] = {}
+        self.prompt_ids = deque(maxlen=32)
         # Active DSH 0.1.5 assistant-stream attempt per followed session.
         self._live_attempts: dict[str, dict[str, Any]] = {}
         # sessionId -> (origin, parentSessionId) from the last `session/list`.
@@ -1037,6 +1042,25 @@ class DshEventThread:
             seen.intersection_update({item for item in seen if item >= floor})
         return True
 
+    def _recent_replies(self, records):
+        requested = set(self.prompt_ids.copy())
+        if not requested:
+            return
+        include = False
+        for record in records:
+            if not isinstance(record, dict) or record.get("type") != "event":
+                continue
+            event = record.get("event") or {}
+            kind = event.get("type")
+            if kind == "user/message":
+                source = (event.get("data") or {}).get("source") or {}
+                if source.get("rpcId"):
+                    include = source["rpcId"] in requested
+            elif kind == "turn/end":
+                include = False
+            elif include and kind == "assistant/message":
+                yield record
+
     def _decode_follow_value(self, session_id: str, value: Any) -> None:
         if not isinstance(value, dict):
             return
@@ -1044,7 +1068,9 @@ class DshEventThread:
             assistant_stream = value.get("assistantStream")
             if isinstance(assistant_stream, dict):
                 self._seed_assistant_stream_baseline(session_id, assistant_stream)
-            records = value.get("records") or []
+            # 首次关注和重连的历史只恢复本进程发出的消息。
+            # 只取已提交的回答，避免展开每个历史 delta 后在 Qt 线程丢弃。
+            records = self._recent_replies(value.get("records") or [])
         elif value.get("type") == "event" and isinstance(value.get("event"), dict):
             records = [value]
         elif value.get("type") == "assistant-stream":
@@ -1071,6 +1097,7 @@ class DshEventThread:
                 {
                     "sessionId": session_id,
                     "event": {"type": event_type, "data": data},
+                    "delivery": "recovered" if value.get("type") == "snapshot" else "live",
                 },
                 seq=event.get("seq"),
             )
@@ -1143,6 +1170,7 @@ class DshEventThread:
             "session/event",
             {
                 "sessionId": session_id,
+                "delivery": "live",
                 "event": {
                     "type": "assistant/chunk",
                     "data": {

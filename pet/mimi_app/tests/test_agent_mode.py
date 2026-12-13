@@ -83,12 +83,16 @@ class AgentSessionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_creates_and_archives_shadow_session(self):
+    def test_creates_active_mimi_session_without_changing_host_permissions(self):
+        def forbid_changes(*args):
+            self.fail("创建桌宠会话不应修改宿主的权限配置")
+        self.integration.bridge.settings_set_permission_preset = forbid_changes
         ok = self.integration.ensure_agent_session()
         self.assertTrue(ok)
         sid = self.integration._agent_session_id
         self.assertIsNotNone(sid)
-        self.assertIn(sid, self.integration.bridge.archived)
+        self.assertEqual(self.integration.bridge.archived, [])
+        self.assertEqual(self.integration.bridge.renamed, [(sid, "Mimi 管家")])
         # 人设prompt已发一次
         self.assertTrue(any(text for s, text in self.integration.bridge.prompts if s == sid))
 
@@ -97,9 +101,12 @@ class AgentSessionTests(unittest.TestCase):
         self.assertTrue(self.integration._agent_session_file.is_file())
         second = DshIntegration(FakeEngine())
         second.bridge = FakeBridge()
+        second.bridge.sessions.append(SimpleNamespace(session_id=self.integration._agent_session_id))
         second._agent_session_file = self.integration._agent_session_file
         self.assertTrue(second.ensure_agent_session())
         self.assertEqual(second._agent_session_id, self.integration._agent_session_id)
+        self.assertEqual(second.bridge._next, 0)
+        self.assertEqual(second.bridge.prompts, [])
 
     def test_set_mode_agent(self):
         self.assertTrue(self.integration.set_mode("agent"))

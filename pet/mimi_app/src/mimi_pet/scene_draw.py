@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF
 
 # 布景配色：低饱和，避免和角色抢眼
@@ -30,6 +30,24 @@ POT = QColor(0xC4, 0x8F, 0x74)
 BALL = QColor(0x7E, 0x9C, 0xE8)
 STAR = QColor(0xFF, 0xD2, 0x6E)
 
+# 每种图形的半宽和高度，以底部中心为原点，不含阴影和灯光。
+_ITEM_EXTENTS = {"books": (20, 19), "lamp": (11, 32), "cushion": (20, 11), "plant": (9, 27)}
+
+
+def scene_item_geometry(
+    asset_id: str, point: QPointF, scale: float, size: QSize,
+) -> tuple[QPointF, float, QRectF]:
+    """绘制和命中共用窗口内的落点、缩放和拖动区域，单位都是逻辑像素。"""
+    half_w, height = _ITEM_EXTENTS[asset_id]
+    scale = min(max(0.4, scale), 3.0, size.width() / (2 * half_w + 8), size.height() / (height + 10))
+    half_w *= scale
+    height *= scale
+    margin = min(size.width() / 2, max(26.0, half_w + 4.0))
+    x = min(max(point.x(), margin), size.width() - margin)
+    y = min(max(point.y(), height + 4.0), size.height() - 6.0 * scale)
+    bounds = QRectF(x - half_w, y - height, 2 * half_w, height)
+    return QPointF(x, y), scale, bounds.adjusted(-4, -4, 4, 4)
+
 
 def draw_scene_item(
     painter: QPainter,
@@ -38,10 +56,15 @@ def draw_scene_item(
     scale: float,
     *,
     light_on: bool = False,
+    edit_bounds: QRectF | None = None,
 ) -> None:
     """画一个布景物件，原点在物件底部中心。"""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if edit_bounds is not None:
+        painter.setPen(QPen(QColor(63, 96, 164), 1.0, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(219, 231, 255, 80))
+        painter.drawRoundedRect(edit_bounds, 4, 4)
     painter.translate(center)
     # 落地阴影：让物件看起来是放在桌上，不是浮在角色旁边。
     painter.setPen(Qt.PenStyle.NoPen)

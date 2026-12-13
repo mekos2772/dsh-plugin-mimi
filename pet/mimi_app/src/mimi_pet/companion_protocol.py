@@ -27,8 +27,17 @@ class CompanionActions:
             "quiet": service.quiet,
             "system_blocked": service.system_blocked,
             "status_text": service.status_text(),
-            "reminders": [asdict(item) for item in service.active_reminders],
-            "notices": [asdict(item) for item in reversed(service.notices)],
+            # 两类记录都只含标量。逐条投影协议字段，避免递归复制和共享可变快照。
+            "reminders": [
+                {"id": r.id, "text": r.text, "due_at": r.due_at,
+                 "status": r.status, "occurrence": r.occurrence}
+                for r in service.active_reminders
+            ],
+            "notices": [
+                {"id": n.id, "text": n.text, "created_at": n.created_at,
+                 "kind": n.kind, "source_id": n.source_id, "delivered": n.delivered}
+                for n in reversed(service.notices)
+            ],
             "storage_error": service.store.error if service.store else "",
             "revision": service.revision,
             # 造型能力摘要：DSH 面板据此展示每套衣服能做什么，
@@ -113,6 +122,8 @@ class CompanionActions:
             return {"message": service.update_reminder(command.text, status="cancelled")}
         if kind == "show":
             return {"message": "提醒与通知在 DSH 的 Mimi 面板中。", "section": "reminders"}
+        if kind == "show_notices":
+            return {"message": "最近通知在 DSH 的 Mimi 面板中。", "section": "notices"}
         if kind == "status":
             service.tick()
             return {"message": service.status_text()}
@@ -207,10 +218,8 @@ class CompanionActions:
                 raise ValueError(message)
         else:
             text = self._text(action.get("text"), limit=300)
-            command = parse_command(text, now=service.wall_clock())
+            command = parse_command(text, now=service.wall_clock(), default_minutes=self.default_minutes)
             if command is None:
                 raise ValueError("这里接受专注和提醒指令，例如：20 分钟后提醒我喝水。")
-            if text in ("专注", "开始专注"):
-                command = CompanionCommand("focus_start", minutes=self.default_minutes)
             return self._command(command)
         return {"message": message}

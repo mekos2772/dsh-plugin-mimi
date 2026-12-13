@@ -24,7 +24,8 @@ from .collision import WorkArea, ground_for_point
 from .debug_overlay import draw_debug_overlay
 from .engine import PetEngine, touch_region
 from .glass_menu import LIQUID_GLASS_QSS, GlassMenu, submenu
-from .scene_draw import draw_scene_item, draw_toy, draw_toy_bar
+from .scene_draw import draw_scene_item, draw_toy, draw_toy_bar, scene_item_geometry
+from .scene_wrapup import MAX_SCENE_ITEMS, SCENE_ITEMS, SceneItem
 from . import menu_labels
 
 # Dropped picture files count as treats (bread) for the pet.
@@ -38,6 +39,8 @@ class MimiWindow(QWidget):
     head_hovered = Signal(bool)
     # 需要弹出卡片的功能入口（便签/任务/收尾），具体 UI 由 qt_app 接。
     feature_requested = Signal(str)
+    files_dropped = Signal(list)
+    text_dropped = Signal(str)
     bubble_requested = Signal(str, str)
 
     def __init__(
@@ -62,7 +65,7 @@ class MimiWindow(QWidget):
         # 玩具盒状态（F06），由 qt_app 每帧写入。
         self._toy_state = None
         self._drag_scene_item = None
-        self._drag_scene_origin = None
+        self._scene_grab_offset = QPointF()
         # F01–F08 的总服务，由 qt_app 注入。
         self.hub = None
         self._snapshot: RenderSnapshot | None = None
@@ -75,6 +78,7 @@ class MimiWindow(QWidget):
         # never drags.
         self._press_armed = False
         self._press_pos = None
+        self._press_time = 0.0
         self._press_local = None
         self._long_press_s = float(engine.drag.config.long_press_s)
         self._start_move_px = float(engine.drag.config.drag_start_move_px)
@@ -145,6 +149,12 @@ class MimiWindow(QWidget):
         engine = self.engine
         return (self.width() / 2.0, float(engine.pivot_display_y))
 
+    def _scene_geometry(self, item: SceneItem, point: QPointF | None = None):
+        if point is None:
+            ox, oy = self._scene_origin()
+            point = QPointF(ox + item.offset_x, oy + item.offset_y)
+        return scene_item_geometry(item.asset_id, point, item.scale, self.size())
+
     def _draw_scene(self, painter: QPainter, *, behind: bool) -> None:
         """画 F07 的小布景。物件按 z 分到角色前后两层。"""
         hub = self.hub
@@ -153,22 +163,19 @@ class MimiWindow(QWidget):
         scene = hub.scene
         if not scene.is_visible or not scene.scene.items:
             return
-        ox, oy = self._scene_origin()
-        # 窗口只包住角色，物件很容易落在外框之外被裁掉；
-        # 绘制前把位置夹进窗口内，保证用户永远看得见自己摆的东西。
-        margin = 26.0
         for item in scene.scene.items:
-            is_behind = item.z < 0
+            # 编辑时把后景物件也提到前面，避免被角色挡住而抓不到。
+            is_behind = item.z < 0 and not scene.editing
             if is_behind != behind:
                 continue
-            x = min(max(ox + item.offset_x, margin), self.width() - margin)
-            y = min(max(oy + item.offset_y, margin), self.height() - 6.0)
+            point, scale, bounds = self._scene_geometry(item)
             draw_scene_item(
                 painter,
                 item.asset_id,
-                QPointF(x, y),
-                max(0.4, min(3.0, item.scale)),
+                point,
+                scale,
                 light_on=item.light_on,
+                edit_bounds=bounds if scene.editing else None,
             )
 
     def _draw_toys(self, painter: QPainter) -> None:
@@ -271,28 +278,24 @@ class MimiWindow(QWidget):
                 return True
         return False
 
-    def _hit_scene_item(self, pos):
-        """编辑模式下的物件命中：返回最近的一个物件。"""
+    def _hit_scene_item(self, pos: QPointF) -> SceneItem | None:
+        """只在编辑时命中物件，优先最上层的拖动框。"""
         hub = self.hub
         if hub is None or not hub.scene.editing or not hub.scene.is_visible:
             return None
-        ox, oy = self._scene_origin()
-        best = None
-        best_d2 = 30.0 * 30.0
-        for item in hub.scene.scene.items:
-            dx = float(pos.x()) - (ox + item.offset_x)
-            dy = float(pos.y()) - (oy + item.offset_y)
-            d2 = dx * dx + dy * dy
-            if d2 <= best_d2:
-                best, best_d2 = item, d2
-        return best
+        for item in reversed(hub.scene.scene.items):
+            _, _, bounds = self._scene_geometry(item)
+            if bounds.contains(pos):
+                return item
+        return None
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt override)
         if event.button() == Qt.MouseButton.LeftButton and self.hub is not None:
             item = self._hit_scene_item(event.position())
             if item is not None:
                 self._drag_scene_item = item
-                self._drag_scene_origin = event.position()
+                point, _, _ = self._scene_geometry(item)
+                self._scene_grab_offset = event.position() - point
                 event.accept()
                 return
         if event.button() == Qt.MouseButton.LeftButton and self._hit_toy(event.position()):
@@ -308,36 +311,35 @@ class MimiWindow(QWidget):
             self._dragging = True
             self._press_armed = True
             self._press_pos = event.globalPosition()
+            self._press_time = time.perf_counter()
             self._press_local = event.position()
             self._long_press_timer.start()
             event.accept()
 
-    def _begin_drag(self, x: float, y: float) -> None:
+    def _begin_drag(self, x: float, y: float, timestamp: float) -> None:
         self._press_armed = False
         self._long_press_timer.stop()
-        self.engine.begin_drag(x, y, time.perf_counter())
+        self.engine.begin_drag(x, y, timestamp)
         self.grabMouse()
 
     def _on_long_press(self) -> None:
         if not self._press_armed:
             return
         cursor = QCursor.pos()
-        self._begin_drag(float(cursor.x()), float(cursor.y()))
+        self._begin_drag(float(cursor.x()), float(cursor.y()), time.perf_counter())
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt override)
-        item = getattr(self, "_drag_scene_item", None)
+        item = self._drag_scene_item
         if item is not None and self.hub is not None:
-            origin = self._drag_scene_origin
+            # 以夹取后的实际落点为准，缩小窗口后仍能从边缘直接拖回。
+            point, _, _ = self._scene_geometry(item, event.position() - self._scene_grab_offset)
+            ox, oy = self._scene_origin()
             self.hub.scene.move_item(
-                item.id,
-                event.position().x() - origin.x(),
-                event.position().y() - origin.y(),
+                item.id, point.x() - ox - item.offset_x, point.y() - oy - item.offset_y
             )
-            self._drag_scene_origin = event.position()
             self.update()
             event.accept()
             return
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt override)
         self._set_head_hovered(self._is_head_at(event.position().toPoint()))
         if self.engine.states.state is PetState.DRAGGING:
             self.engine.update_drag(
@@ -353,7 +355,7 @@ class MimiWindow(QWidget):
             # immediately (fast drags must not wait for the long press).
             delta = event.globalPosition() - self._press_pos
             if abs(delta.x()) > self._start_move_px or abs(delta.y()) > self._start_move_px:
-                self._begin_drag(event.globalPosition().x(), event.globalPosition().y())
+                self._begin_drag(self._press_pos.x(), self._press_pos.y(), self._press_time)
                 self.engine.update_drag(
                     event.globalPosition().x(),
                     event.globalPosition().y(),
@@ -427,24 +429,38 @@ class MimiWindow(QWidget):
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 (Qt override)
         mime = event.mimeData()
-        if mime.hasUrls() or mime.hasText():
-            event.acceptProposedAction()
+        if (mime.hasUrls() or mime.hasText()) and event.possibleActions() & Qt.DropAction.CopyAction:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
         else:
             event.ignore()
 
-    def dropEvent(self, event) -> None:  # noqa: N802 (Qt override)
+    def dropEvent(self, event) -> None:  # noqa: N802
+        # 只接收副本，禁止来源程序把打开预览理解成已完成移动。
+        if not event.possibleActions() & Qt.DropAction.CopyAction:
+            event.ignore()
+            return
         mime = event.mimeData()
-        if mime.hasUrls():
-            # Pictures are treats: dropping an image feeds her bread.
-            paths = [url.toLocalFile() for url in mime.urls()]
-            if any(path.lower().endswith(FEED_IMAGE_EXTS) for path in paths):
-                if self.engine.feed_bread():
-                    event.acceptProposedAction()
+        paths = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+        if paths:
+            if len(paths) == 1 and paths[0].lower().endswith(FEED_IMAGE_EXTS):
+                self.engine.feed_bread()
+                self.bubble_requested.emit("单图用于投喂。整理图片请用「整理桌面 → 选文件」。", "companion")
+            else:
+                if getattr(self, "assistant", None) and self.assistant.organizing:
+                    self.bubble_requested.emit("正在处理上一批，请稍后重新拖入。", "companion")
+                    event.ignore()
                     return
-        if self.engine.receive_drop():
-            event.acceptProposedAction()
+                self.engine.receive_drop()
+                self.files_dropped.emit(paths)
+        elif mime.hasText() and mime.text().strip():
+            self.engine.receive_drop()
+            self.text_dropped.emit(mime.text().strip())
         else:
             event.ignore()
+            return
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
 
     # ------------------------------------------------------------------ menu
 
@@ -475,13 +491,8 @@ class MimiWindow(QWidget):
     # ------------------------------------------------------ 菜单分组
 
     def _menu_header(self, menu: QMenu, title: str, status: str = "", counts: str = "") -> None:
-        """菜单顶部的只读状态区。
-
-        用 QWidgetAction 而不是禁用的 QAction：后者会继承 disabled 的灰色，
-        在一堆可点条目里看起来像"坏了"。分成三行——名字、当前状态、计数——
-        这样长状态不会把计数挤掉。
-        """
-        from PySide6.QtWidgets import QLabel, QVBoxLayout
+        """保留原状态头，在同一行提供助手和文件整理入口。"""
+        from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
         from PySide6.QtGui import QPalette
 
@@ -503,7 +514,17 @@ class MimiWindow(QWidget):
         head = QLabel(title)
         # 浅色玻璃底上必须用深色文字；沿用深色主题的浅灰会几乎看不见。
         head.setStyleSheet("color:#16203a; font-size:13px; font-weight:600;")
-        column.addWidget(head)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(head, 1)
+        for text, kind in (("今日助手", "assistant"), ("整理桌面", "organize")):
+            button = QPushButton(text)
+            button.setStyleSheet("QPushButton{color:#3257aa;background:#e1ebff;border-radius:5px;"
+                                 "padding:5px 8px;font-size:12px;} QPushButton:hover{background:#ccdcff;}")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _checked=False, entry=kind: self._open_feature(menu, entry))
+            row.addWidget(button)
+        column.addLayout(row)
         if status:
             line = QLabel(menu_labels.short_label(status, limit=30))
             line.setStyleSheet("color:#5f6b85; font-size:11px;")
@@ -515,6 +536,10 @@ class MimiWindow(QWidget):
             column.addWidget(line)
         action.setDefaultWidget(box)
         menu.addAction(action)
+
+    def _open_feature(self, menu, kind):
+        menu.close()
+        self.feature_requested.emit(kind)
 
     def _menu_status(self) -> tuple[str, str]:
         """返回 (当前状态, 计数行)。两行分开，避免互相挤掉。"""
@@ -569,16 +594,39 @@ class MimiWindow(QWidget):
             self.media.build_menu(music_ctl)
 
         sub.addSeparator()
-        toggle = sub.addAction("收起小空间" if hub.scene.is_visible else "打开小空间")
-        toggle.triggered.connect(self._toggle_scene)
-        if hub.scene.scene.items:
-            lamp = sub.addAction("开关小灯")
-            lamp.triggered.connect(lambda: self._hub_say(hub.scene.toggle_lamp()))
-            layout = sub.addAction(
-                "改成固定角落" if hub.scene.scene.placement == "follow" else "改成跟着走"
-            )
-            layout.triggered.connect(self._toggle_placement)
+        self._build_scene_menu(sub)
         return sub
+
+    def _build_scene_menu(self, parent: QMenu) -> None:
+        scene = self.hub.scene
+        items = {item.asset_id: item for item in scene.scene.items}
+        if scene.editing:
+            parent.addAction("保存布局").triggered.connect(lambda: self._hub_say(scene.commit_edit()))
+            parent.addAction("取消编辑").triggered.connect(lambda: self._hub_say(scene.cancel_edit()))
+        elif items:
+            toggle = parent.addAction("收起小空间" if scene.is_visible else "打开小空间")
+            toggle.triggered.connect(self._toggle_scene)
+            if scene.is_visible:
+                parent.addAction("编辑布局").triggered.connect(lambda: self._hub_say(scene.begin_edit()))
+
+        menu = submenu(parent, f"布置小空间（{len(items)}/{MAX_SCENE_ITEMS}）")
+        menu.setStyleSheet(self.MENU_QSS)
+        menu_labels.cap_width(menu)
+        for asset, label in SCENE_ITEMS.items():
+            if asset in items:
+                action = menu.addAction(f"移除{label}")
+                action.triggered.connect(
+                    lambda _checked=False, key=items[asset].id: self._hub_say(scene.remove_item(key))
+                )
+            else:
+                action = menu.addAction(f"添加{label}")
+                action.setEnabled(len(items) < MAX_SCENE_ITEMS)
+                action.triggered.connect(
+                    lambda _checked=False, key=asset: self._hub_say(scene.add_item(key))
+                )
+        if scene.is_visible and "lamp" in items:
+            lamp = parent.addAction("关掉小灯" if items["lamp"].light_on else "点亮小灯")
+            lamp.triggered.connect(lambda: self._hub_say(scene.toggle_lamp()))
 
     def _build_records_menu(self, parent: QMenu) -> QMenu:
         """记录与任务：便签、三步任务、下班收尾。"""
@@ -598,7 +646,7 @@ class MimiWindow(QWidget):
         notes = sub.addAction(f"全部便签（{hub.notes.count()}）")
         notes.triggered.connect(lambda: self.feature_requested.emit("notes_list"))
 
-        task_menu = submenu(sub, f"任务（{len(hub.tasks.open_tasks())}）")
+        task_menu = submenu(sub, f"任务（{hub.tasks.open_count()}）")
         task_menu.setStyleSheet(self.MENU_QSS)
         menu_labels.cap_width(task_menu)
         new_task = task_menu.addAction("拆成三步…")
@@ -609,11 +657,15 @@ class MimiWindow(QWidget):
         if active is not None:
             task_menu.addSeparator()
             step = active.current_step
-            label = f"完成：{step.text}" if step else "完成当前任务"
-            done_item = task_menu.addAction(menu_labels.short_label(label))
-            done_item.setToolTip(label)
-            done_item.triggered.connect(lambda: self._finish_task_step(active.id))
+            if step is not None:
+                label = f"完成：{step.text}"
+                done_item = task_menu.addAction(menu_labels.short_label(label))
+                done_item.setToolTip(label)
+                done_item.triggered.connect(
+                    lambda _checked=False, tid=active.id, sid=step.id: self._finish_task_step(tid, sid)
+                )
             undo_item = task_menu.addAction("撤销上一步")
+            undo_item.setEnabled(active.done_count > 0)
             undo_item.triggered.connect(lambda: self._undo_task_step(active.id))
             pause_item = task_menu.addAction("先停一下")
             pause_item.triggered.connect(lambda: self._hub_say(hub.tasks.pause(active.id)))
@@ -652,7 +704,7 @@ class MimiWindow(QWidget):
                     lambda checked=False, kind=plan["kind"]: self._toggle_health(kind, checked)
                 )
             health.addSeparator()
-            tune = health.addAction("调整间隔与上限…")
+            tune = health.addAction("设置日期、时段与间隔…")
             tune.triggered.connect(lambda: self.feature_requested.emit("health_settings"))
 
         sub.addSeparator()
@@ -669,9 +721,8 @@ class MimiWindow(QWidget):
         if message:
             self.bubble_requested.emit(message, "companion")
 
-    def _finish_task_step(self, task_id: str) -> None:
-        ok, message = self.hub.complete_task_step(task_id)
-        self._hub_say((ok, message))
+    def _finish_task_step(self, task_id: str, step_id: str) -> None:
+        self._hub_say(self.hub.complete_task_step(task_id, step_id))
 
     def _undo_task_step(self, task_id: str) -> None:
         self._hub_say(self.hub.undo_task_step(task_id))
@@ -679,11 +730,6 @@ class MimiWindow(QWidget):
     def _toggle_scene(self) -> None:
         hub = self.hub
         self._hub_say(hub.scene.hide() if hub.scene.is_visible else hub.scene.show())
-
-    def _toggle_placement(self) -> None:
-        hub = self.hub
-        target = "fixed" if hub.scene.scene.placement == "follow" else "follow"
-        self._hub_say(hub.scene.set_placement(target))
 
     def _start_toy(self, toy: str) -> None:
         ok, message = self.hub.start_toy(toy)
@@ -727,6 +773,7 @@ class MimiWindow(QWidget):
         menu_labels.cap_width(outfit_menu)
 
         current = service.selection.id
+        preview_id = service.preview_id
         group = QActionGroup(outfit_menu)
         group.setExclusive(True)
 
@@ -738,6 +785,8 @@ class MimiWindow(QWidget):
 
         for spec in catalog.presets():
             suffix = "" if spec.is_daily else "（展示）"
+            if preview_id == spec.id:
+                suffix += "（试穿中）"
             item = outfit_menu.addAction(f"{spec.name_zh}{suffix}")
             # 选中前就能看到这套衣服到底能做什么，不必试了才发现缺动作。
             acts = len(spec.supported_actions)
@@ -754,8 +803,10 @@ class MimiWindow(QWidget):
                 lambda _checked=False, oid=spec.id: self._choose_outfit(oid)
             )
 
-        if service.preview_id:
+        if preview_id:
             outfit_menu.addSeparator()
+            save = outfit_menu.addAction("保存这套")
+            save.triggered.connect(lambda: self._apply_outfit(preview_id))
             cancel = outfit_menu.addAction("取消试穿")
             cancel.triggered.connect(self._cancel_preview)
 
@@ -789,7 +840,7 @@ class MimiWindow(QWidget):
         """
         if not self.engine.set_outfit(outfit):
             return
-        if self.engine.pending_outfit is not None:
+        if self.engine.has_pending_outfit:
             self.engine.apply_pending_outfit_now()
 
     def _preview_outfit(self, outfit_id: str) -> None:
@@ -800,8 +851,9 @@ class MimiWindow(QWidget):
         ok, message = service.preview(outfit_id)
         if ok:
             self._apply_engine_outfit(service.effective())
+            message += "\n在「造型」里选「保存这套」或「取消试穿」。"
         if message:
-            self.bubble_requested.emit(message + "\n再点一次就保存。", "companion")
+            self.bubble_requested.emit(message, "companion")
 
     def _cancel_preview(self) -> None:
         service = self.outfits
@@ -1033,10 +1085,11 @@ class MimiWindow(QWidget):
         model_menu = submenu(dsh_menu, "桌宠模型")
         model_menu.setStyleSheet(self.MENU_QSS)
         menu_labels.cap_width(model_menu)
-        catalog = self.dsh.session_model_choices(force_refresh=True)
+        catalog = self.dsh.session_model_choices()
         current_provider, current_model, current_effort = self.dsh.current_session_model(current_sid)
         if not catalog:
-            empty = model_menu.addAction("暂无可用模型")
+            pending = self.dsh._catalog_pending
+            empty = model_menu.addAction("正在获取，稍后重新打开…" if pending else "暂无可用模型")
             empty.setEnabled(False)
             if self.dsh._model_catalog_error:
                 menu_labels.add_item(
@@ -1105,6 +1158,9 @@ class MimiWindow(QWidget):
             return
         if not self.dsh.set_mode(mode):
             action.setChecked(False)
+            if self.dsh.sending:
+                self.bubble_requested.emit("消息发送中，请稍后再切换。", "companion")
+                return
             self.bubble_requested.emit("切换失败：DSH 没连上，或桌宠会话创建不了。", "companion")
             return
         # 切换成功要明确告诉用户"现在能干什么"，否则桌宠模式看起来只是换了个标签。

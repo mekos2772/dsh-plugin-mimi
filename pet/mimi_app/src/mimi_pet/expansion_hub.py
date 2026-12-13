@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .daily_stats import StatsTracker
 from .debug_log import dbg
 from .health_plans import HealthPlanner, KIND_NAMES
 from .music_companion import MusicCompanion
@@ -71,6 +72,7 @@ class ExpansionHub:
         self._pending: list[PendingAnimation] = []
         self._toy_was_active = False
         self._data_root = data_root
+        self.stats: StatsTracker | None = None
 
     # ------------------------------------------------------------ 动画队列
 
@@ -93,6 +95,8 @@ class ExpansionHub:
         except NoteError as exc:
             return False, str(exc), ""
         if note is not None:
+            if self.stats:
+                self.stats.note_note()
             self.request_animation("peek_note", source="note", key=f"note:{note.id}")
             return True, message, note.id
         return False, message, ""
@@ -128,6 +132,11 @@ class ExpansionHub:
         if not ok:
             return False, payload.get("message", "")
         if payload.get("event"):
+            if self.stats:
+                if payload.get("finished"):
+                    self.stats.note_task_done(steps=1)
+                else:
+                    self.stats.note_step_done()
             action = ANIM_TASK_DONE if payload.get("finished") else ANIM_STEP_DONE
             self.request_animation(action, source="task", key=payload.get("event_key", ""))
         message = payload.get("message", "")
@@ -137,7 +146,13 @@ class ExpansionHub:
         return True, message
 
     def undo_task_step(self, task_id: str) -> tuple[bool, str]:
-        return self.tasks.undo_step(task_id)
+        task = self.tasks.get(task_id)
+        finished = task is not None and task.status == "completed"
+        last = task.last_done_step if task else None
+        ok, message = self.tasks.undo_step(task_id)
+        if ok and self.stats and last:
+            self.stats.undo_step(last.completed_at, finished=finished)
+        return ok, message
 
     # ------------------------------------------------------- 任务 × 专注联动
 
@@ -233,6 +248,8 @@ class ExpansionHub:
     def complete_health(self, occurrence_id: str) -> tuple[bool, str]:
         ok, message = self.health.complete(occurrence_id)
         if ok:
+            if self.stats:
+                self.stats.note_health_done()
             # 按计划类型选动作：喝水/远望/伸展各自更贴合，不必统一成喝水。
             plan_kind = ""
             occ = self.health.occurrences.get(occurrence_id)
@@ -269,12 +286,7 @@ class ExpansionHub:
 
     def snapshot(self) -> dict:
         return {
-            "notes": {
-                "count": self.notes.count(),
-                "active": len(self.notes.list()),
-                "trashed": len(self.notes.trashed()),
-                "error": self.notes.error,
-            },
+            "notes": self.notes.summary(),
             "tasks": self.tasks.summary(),
             "scene": {
                 "visible": self.scene.is_visible,
@@ -294,7 +306,7 @@ class ExpansionHub:
 
     # ------------------------------------------------------------ 每帧
 
-    def tick(self, dt_s: float) -> dict:
+    def tick(self, dt_s: float, *, check_health: bool = True) -> dict:
         """统一推进与时间相关的子服务；返回需要界面立刻响应的信息。"""
         events: dict = {}
         toy_payload = self.toys.tick(dt_s)
@@ -306,7 +318,7 @@ class ExpansionHub:
         elif getattr(self, "_toy_was_active", False):
             self._toy_was_active = False
             events["toy"] = toy_payload
-        due = self.health.due()
+        due = self.health.due() if check_health else None
         if due is not None:
             plan = self.health.plans.get(due.plan_id)
             kind = plan.kind if plan else "water"

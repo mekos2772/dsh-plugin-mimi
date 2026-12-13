@@ -97,7 +97,6 @@ class _QuickInput(QLineEdit):
         text = self.text().strip()
         if text:
             self.submitted.emit(text)
-            self.clear()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt override)
         if event.key() == Qt.Key.Key_Escape:
@@ -279,7 +278,7 @@ class DshPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         if not self.isVisible():
             self.show()
-        self.raise_()
+            self.raise_()
 
     show_capsule = show_box  # compat alias
 
@@ -335,7 +334,7 @@ class DshPanel(QWidget):
         text = (text or "").strip()
         if not text or self._busy:
             return
-        self.quick_input.clear()
+        # 等发送回执再清空，失败时可以直接修改重试。
         self.send_requested.emit(text)
 
     # ------------------------------------------------------------------ position
@@ -379,8 +378,10 @@ class DshPanel(QWidget):
             geo = screen.availableGeometry()
             x = max(geo.left(), min(x, geo.right() - w))
             y = max(geo.top(), min(y, geo.bottom() - h))
-        self.resize(w, h)
-        self.move(x, y)
+        if (self.width(), self.height()) != (w, h):
+            self.resize(w, h)
+        if (self.x(), self.y()) != (x, y):
+            self.move(x, y)
 
     # ------------------------------------------------------------------ status
 

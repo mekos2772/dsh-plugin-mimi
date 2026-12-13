@@ -25,6 +25,12 @@ from .asset_prefetch import AssetPrefetcher
 DEFAULT_BUDGET_BYTES = 192 * 1024 * 1024
 
 
+def _asset_key(path: Path) -> str:
+    # The manifests already supply absolute paths. Resolving them on every
+    # hit would query the filesystem for each component, even for warm frames.
+    return str(path if path.is_absolute() else path.resolve())
+
+
 def _pixmap_bytes(pixmap: QPixmap) -> int:
     """解码后的近似占用：宽 × 高 × 4 字节。"""
     try:
@@ -61,10 +67,10 @@ class ImageCache:
             self.dpr = _screen_dpr()
         # 素材在外置卷上冷读 41–252 ms/件（见 asset_prefetch 的实测），
         # 主线程直接 QPixmap(path) 会把整只桌宠冻住。预取线程先把字节读进
-        # 内存，这里只做解码。没预取到就先记下来让后台补，本帧跳过不阻塞。
+        # 内存，这里只做解码。没预取到时同步兜底并让后台补齐，保证不丢帧。
         self.prefetch = prefetcher if prefetcher is not None else AssetPrefetcher()
         self._pixmaps: "OrderedDict[str, QPixmap]" = OrderedDict()
-        self._scaled: "OrderedDict[tuple[str, int, int], QPixmap]" = OrderedDict()
+        self._scaled: dict[tuple[str, int, int, float], QPixmap] = {}
         self._generic: dict[Any, Any] = {}
         self._bytes = 0
         self._hits = 0
@@ -127,7 +133,7 @@ class ImageCache:
             pass
 
     def pixmap(self, path: Path) -> QPixmap:
-        key = str(path.resolve())
+        key = _asset_key(path)
         cached = self._pixmaps.get(key)
         if cached is not None:
             self._hits += 1
@@ -146,11 +152,13 @@ class ImageCache:
         dpr = self.dpr
         target = QSize(max(1, int(round(size.width() * dpr))),
                        max(1, int(round(size.height() * dpr))))
-        key = (str(path.resolve()), target.width(), target.height())
+        asset = _asset_key(path)
+        key = (asset, target.width(), target.height(), dpr)
         cached = self._scaled.get(key)
         if cached is not None:
             self._hits += 1
-            self._scaled.move_to_end(key)
+            # Eviction operates on the original and all its variants together.
+            self._pixmaps.move_to_end(asset)
             return cached
         source = self.pixmap(path)
         scaled = source.scaled(
@@ -160,6 +168,10 @@ class ImageCache:
         )
         if dpr != 1.0:
             scaled.setDevicePixelRatio(dpr)
+        if asset not in self._pixmaps:
+            # Oversized source was evicted immediately. No parent remains to
+            # evict this variant later, so return it without retaining it.
+            return scaled
         self._scaled[key] = scaled
         self._bytes += _pixmap_bytes(scaled)
         self._trim()

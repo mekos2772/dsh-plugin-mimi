@@ -117,16 +117,28 @@ class StatsTracker:
             self._pending_save = 0.0
             self._save()
 
+    def undo_step(self, completed_at: float, *, finished: bool) -> None:
+        self._roll()
+        if date.fromtimestamp(completed_at).isoformat() != self.today.day:
+            return
+        self.today.steps_done = max(0, self.today.steps_done - 1)
+        if finished:
+            self.today.tasks_done = max(0, self.today.tasks_done - 1)
+        self._save()
+
     def note_task_done(self, steps: int = 0) -> None:
+        self._roll()
         self.today.tasks_done += 1
         self.today.steps_done += max(0, steps)
         self._save()
 
     def note_step_done(self) -> None:
+        self._roll()
         self.today.steps_done += 1
         self._save()
 
     def note_note(self) -> None:
+        self._roll()
         self.today.notes_added += 1
         self._save()
 
@@ -134,6 +146,7 @@ class StatsTracker:
         self.today.proactive_count += 1
 
     def note_health_done(self) -> None:
+        self._roll()
         self.today.health_done += 1
         self._save()
 

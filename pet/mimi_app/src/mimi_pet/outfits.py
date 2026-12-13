@@ -18,7 +18,12 @@ from pathlib import Path
 
 from .action_library import _abs_path
 from .debug_log import dbg
-from .outfit_actions import action_is_hold, fallback_candidates
+from .outfit_actions import (
+    action_is_hold,
+    fallback_candidates,
+    repair_star_landing,
+    repair_winter_walk,
+)
 
 SCHEMA_VERSION = 1
 
@@ -229,6 +234,13 @@ class OutfitCatalog:
             spec = self._parse(raw)
             if spec is not None:
                 self._outfits[spec.id] = spec
+        winter = self.get("winter_scarf")
+        if winter and winter.supports("walk_right"):
+            festive = self.get("festive_red")
+            winter.action_map["walk_right"] = repair_winter_walk(
+                winter.action_map["walk_right"],
+                festive.action_map.get("walk_right", ()) if festive else (),
+            )
         if not self._outfits:
             self.load_error = "造型目录为空，使用默认外观。"
 
@@ -238,11 +250,11 @@ class OutfitCatalog:
             if raw.get("status") != "usable" or raw.get("enabled") is not True:
                 return None
             frames = tuple(_abs_path(self.root, value) for value in raw["frames"])
-            durations = tuple(int(value) for value in raw["duration_ms"])
-            if not frames or len(frames) != len(durations):
+            idle_durations = tuple(int(value) for value in raw["duration_ms"])
+            if not frames or len(frames) != len(idle_durations):
                 dbg(f"outfit {raw.get('id')}: frame/duration count mismatch")
                 return None
-            if any(value <= 0 for value in durations):
+            if any(value <= 0 for value in idle_durations):
                 dbg(f"outfit {raw.get('id')}: non-positive duration")
                 return None
             # 只检查文件存在；解码由启动资产检查负责，避免领域层依赖 Qt。
@@ -261,6 +273,8 @@ class OutfitCatalog:
                 if not paths or len(paths) != len(durations):
                     dbg(f"outfit {raw.get('id')}/{action_id}: count mismatch")
                     continue
+                if raw["id"] == "star_night" and action_id == "land_recover":
+                    paths, durations = repair_star_landing(paths, durations)
                 if any(not path.is_file() for path in paths):
                     dbg(f"outfit {raw.get('id')}/{action_id}: missing frames")
                     continue
@@ -287,7 +301,7 @@ class OutfitCatalog:
                 description=str(raw.get("description", "")),
                 mode=mode,
                 frames=frames,
-                duration_ms=durations,
+                duration_ms=idle_durations,
                 loop=bool(raw.get("loop", True)),
                 canvas=tuple(int(v) for v in raw.get("canvas", [512, 768])),
                 ground_pivot=tuple(int(v) for v in raw.get("ground_pivot", [256, 744])),

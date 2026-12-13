@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 #: 造型素材一共只产出这 15 个动作 id（与 `presets.json` 的 `actions` 键一致）。
 #: 仅用于文档与校验，运行时不依赖它。
 OUTFIT_ACTION_IDS: tuple[str, ...] = (
@@ -159,3 +161,46 @@ def fallback_candidates(action_id: str) -> tuple[str, ...]:
 def action_is_hold(action_id: str) -> bool:
     """这个动作是不是"保持姿势"类（退化到循环片段时要循环）。"""
     return action_id in HOLD_WHEN_LOOPED
+
+
+# v1.1.1 冬装右行 1…62…2 往返循环。以下帧号（从 1 起）误打包成了红装。
+_WINTER_RED_FRAMES = frozenset({
+    4, 5, 8, 9, 12, 13, 24, 25, 29, 32, 33, 44, 48, 49,
+    52, 53, 64, 65, 68, 72, 73, 87, 91, 101, 116, 117, 120, 121,
+})
+# 去程、回程都坏的四个姿势。从同一段右行选出转身和脚步最接近的过渡帧。
+_WINTER_STEP_MATCH = {4: 61, 8: 26, 33: 14, 52: 10}
+
+
+def repair_winter_walk(walk: tuple[Path, ...], red: tuple[Path, ...]) -> tuple[Path, ...]:
+    """只替换已知错装帧，保留原来的方向、步长和往返节奏。"""
+    if len(walk) != 122 or any(p.name != f"{i:04}.webp" for i, p in enumerate(walk, 1)):
+        return walk
+    damaged = set(_WINTER_RED_FRAMES)
+    # 只在载入时比对可疑帧。补了正确素材后直接放原图，红装不可用时按已知坏帧处理。
+    if len(red) == len(walk):
+        for i in _WINTER_RED_FRAMES:
+            try:
+                if walk[i - 1].read_bytes() != red[i - 1].read_bytes():
+                    damaged.remove(i)
+            except OSError:
+                continue
+    fixed = list(walk)
+    for i in damaged:
+        peer = len(walk) + 2 - i
+        if peer in damaged:
+            peer = _WINTER_STEP_MATCH[min(i, peer)]
+        fixed[i - 1] = walk[peer - 1]
+    return tuple(fixed)
+
+
+def repair_star_landing(
+    paths: tuple[Path, ...], durations: tuple[int, ...]
+) -> tuple[tuple[Path, ...], tuple[int, ...]]:
+    """仅匹配缺 9–15 帧的旧片段。碰撞已发生，从脚底触地的第 18 帧开始。"""
+    original = (*range(1, 9), *range(16, 63))
+    if tuple(p.name for p in paths) != tuple(f"{i:04}.webp" for i in original):
+        return paths, durations
+    # 7、8、16、17 的头顶已被裁切，保留连续的下蹲、回弹和站稳，不再重播起跳。
+    contact = original.index(18)
+    return paths[contact:], durations[contact:]

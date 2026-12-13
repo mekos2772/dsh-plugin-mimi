@@ -29,7 +29,7 @@ NEXT_STEP_LIMIT = 160
 NOTE_LIMIT = 3
 TASK_LIMIT = 3
 LAYOUTS = ("follow", "fixed")
-SCENE_ITEMS = ("books", "lamp", "cushion", "plant")
+SCENE_ITEMS = {"books": "书本", "lamp": "小灯", "cushion": "坐垫", "plant": "盆栽"}
 
 
 class SceneError(ValueError):
@@ -149,7 +149,7 @@ class SceneService:
             SceneItem(**asdict(i)) for i in self.scene.items
         ]})
         self.editing = True
-        return True, "拖动摆一下吧。"
+        return True, "拖动物件，右键在「陪她一会儿」里保存或取消。"
 
     def cancel_edit(self) -> tuple[bool, str]:
         """取消不落盘，恢复进入编辑前的样子。"""
@@ -164,11 +164,13 @@ class SceneService:
     def commit_edit(self) -> tuple[bool, str]:
         if not self.editing:
             return False, "当前不在编辑。"
+        self.scene.revision += 1
+        if not self._save():
+            self.scene.revision -= 1
+            return False, "布局保存失败，仍可重试或取消。"
         self._draft = None
         self.editing = False
-        self.scene.revision += 1
-        saved = self._save()
-        return True, ("摆好了。" if saved else "摆好了，但保存失败。")
+        return True, "摆好了。"
 
     def add_item(self, asset_id: str) -> tuple[bool, str]:
         if asset_id not in SCENE_ITEMS:
@@ -177,12 +179,12 @@ class SceneService:
             return False, "这个物件已经摆出来了。"
         if len(self.scene.items) >= MAX_SCENE_ITEMS:
             return False, f"最多摆 {MAX_SCENE_ITEMS} 个物件。"
-        # 默认把物件摆在角色两侧，避免叠在身上看不见。
         # 摆在角色两侧：角色宽约 150px 居中，所以 ±70 以外才不会被身体挡住。
         # cushion 故意留在正中（后景层），像垫在身下。
         slots = {"books": (-74.0, -6.0), "cushion": (0.0, -4.0),
-                 "lamp": (80.0, -6.0), "plant": (92.0, -16.0)}
+                 "lamp": (80.0, -6.0), "plant": (-74.0, -26.0)}
         dx, dy = slots.get(asset_id, (40.0 * len(self.scene.items), 0.0))
+        self.scene.visible = True
         self.scene.items.append(SceneItem(
             id=uuid.uuid4().hex[:8], asset_id=asset_id,
             offset_x=dx, offset_y=dy,
@@ -191,18 +193,19 @@ class SceneService:
         if self.editing:
             return True, "已加入，记得保存。"
         self.scene.revision += 1
-        self._save()
-        return True, "摆好了。"
+        return True, "摆好了。" if self._save() else "摆好了，但保存失败。"
 
     def remove_item(self, item_id: str) -> tuple[bool, str]:
         before = len(self.scene.items)
         self.scene.items = [i for i in self.scene.items if i.id != item_id]
         if len(self.scene.items) == before:
             return False, "没有这个物件。"
-        if not self.editing:
-            self.scene.revision += 1
-            self._save()
-        return True, "已经收起来了。"
+        if not self.scene.items:
+            self.scene.visible = False
+        if self.editing:
+            return True, "已移除，记得保存。"
+        self.scene.revision += 1
+        return True, "已经收起来了。" if self._save() else "收起来了，但保存失败。"
 
     def move_item(self, item_id: str, dx: float, dy: float) -> bool:
         item = next((i for i in self.scene.items if i.id == item_id), None)
@@ -242,6 +245,8 @@ class SceneService:
             return False, "布景刚被改过，收尾没有覆盖你的摆放。"
         if choice == "keep":
             return True, ""
+        if self.editing:
+            return False, "小空间正在编辑，收尾没有改动布局。"
         if choice == "hide":
             self.scene.visible = False
         elif choice == "lamp_off":
@@ -346,12 +351,12 @@ class WrapupService:
             created_at=now,
         )
         self.wrapups[item.id] = item
-        saved = self._save()
+        if not self._save():
+            del self.wrapups[item.id]
+            raise SceneError("收尾保存失败，请检查文件权限或磁盘空间后重试。")
         message = "今天收好了。"
         if item.next_step:
             message += f" 明天先做：{item.next_step}"
-        if not saved:
-            message += "\n" + (self.error or "保存失败。")
         return item, message
 
     def link_next_task(self, wrapup_id: str, task_id: str) -> None:

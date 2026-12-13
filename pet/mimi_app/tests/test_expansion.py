@@ -659,11 +659,11 @@ class HealthAnimationTests(_Tmp):
     def test_completion_uses_kind_action(self):
         """动作按计划类型选，不写死具体名字（映射会随素材演进）。"""
         from mimi_pet.expansion_hub import ExpansionHub, ANIM_HEALTH_BY_KIND
-        hub = ExpansionHub()
+        morning = datetime(2026, 10, 29, 9, 30).timestamp()
+        hub = ExpansionHub(calendar_clock=lambda: morning)
         hub.health.configure("stretch", enabled=True, interval_minutes=15)
         due = hub.health_due()
-        if due is None:
-            self.skipTest("工作时段外，无法产生候选")
+        self.assertIsNotNone(due)
         ok, _msg = hub.complete_health(due.id)
         self.assertTrue(ok)
         anim = hub.consume_animation()

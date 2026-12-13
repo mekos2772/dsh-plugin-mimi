@@ -122,6 +122,7 @@ class PetEngine:
         # 预设造型：None 表示使用正式素材的默认外观。
         self._outfit = None
         self._pending_outfit = None
+        self._has_pending_outfit = False  # None 也是有效的请求：换回默认造型。
         self._outfit_index = 0
         self._outfit_elapsed_ms = 0.0
         #: 当前造型拥有的全部图路径；渲染层用它阻止"表演时混入默认素材"。
@@ -347,12 +348,14 @@ class PetEngine:
         # 直接丢弃会出现"设置里已保存新造型、画面却永远还是旧的"。
         if self.states.state is not PetState.IDLE:
             self._pending_outfit = outfit
+            self._has_pending_outfit = True
             return True
-        self._pending_outfit = None
         self._activate_outfit(outfit)
         return True
 
     def _activate_outfit(self, outfit) -> None:
+        self._has_pending_outfit = False
+        self._pending_outfit = None
         self._outfit = outfit
         self._outfit_index = 0
         self._outfit_elapsed_ms = 0.0
@@ -379,20 +382,20 @@ class PetEngine:
 
     def _flush_pending_outfit(self) -> None:
         """回到待机时补上排队中的造型切换。"""
-        if self._pending_outfit is None:
-            return
-        if self.states.state is not PetState.IDLE:
-            return
-        self._activate_outfit(self._pending_outfit)
-        self._pending_outfit = None
+        if self._has_pending_outfit and self.states.state is PetState.IDLE:
+            self._activate_outfit(self._pending_outfit)
 
     @property
     def outfit(self):
         return self._outfit
 
     @property
+    def has_pending_outfit(self) -> bool:
+        return self._has_pending_outfit
+
+    @property
     def pending_outfit(self):
-        """排队中、等回到待机才生效的造型（None 表示没有排队）。"""
+        """排队中的目标造型。用 has_pending_outfit 区分默认造型与空队列。"""
         return self._pending_outfit
 
     def apply_pending_outfit_now(self) -> bool:
@@ -402,7 +405,7 @@ class PetEngine:
         待机，是很典型的"设置里换了、画面没换"。这里给界面一个明确的收口：
         先结算当前动作回到待机，再应用造型。
         """
-        if self._pending_outfit is None:
+        if not self._has_pending_outfit:
             return False
         if self.states.state is not PetState.IDLE:
             if self.is_busy_physical():
@@ -417,7 +420,6 @@ class PetEngine:
             if self.states.state is not PetState.IDLE:
                 return False
         self._activate_outfit(self._pending_outfit)
-        self._pending_outfit = None
         return True
 
     def _advance_outfit(self, dt_s: float):

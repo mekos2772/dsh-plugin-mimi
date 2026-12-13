@@ -67,7 +67,8 @@ class AssetPrefetcher:
         self._lock = threading.Lock()
         self._cache: "OrderedDict[str, bytes]" = OrderedDict()
         self._bytes = 0
-        self._queued: set[str] = set()
+        # Pending (priority, sequence) or None while a worker is reading it.
+        self._queued: dict[str, tuple[int, int] | None] = {}
         self._queue: "queue.PriorityQueue[tuple[int, int, str]]" = queue.PriorityQueue()
         self._seq = 0
         self._stop = threading.Event()
@@ -135,10 +136,15 @@ class AssetPrefetcher:
         with self._lock:
             for raw in paths:
                 key = _key(raw)
-                if key in self._cache or key in self._queued:
+                if key in self._cache:
                     continue
-                self._queued.add(key)
+                if key in self._queued:
+                    pending = self._queued[key]
+                    if pending is None or priority >= pending[0]:
+                        continue
+                    # Promote a pending sweep item. Its old ticket becomes stale.
                 self._seq += 1
+                self._queued[key] = (priority, self._seq)
                 self._queue.put((priority, self._seq, key))
                 added += 1
         return added
@@ -172,9 +178,14 @@ class AssetPrefetcher:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                priority, _seq, key = self._queue.get(timeout=0.2)
+                priority, seq, key = self._queue.get(timeout=0.2)
             except queue.Empty:
                 continue
+            with self._lock:
+                if self._queued.get(key) != (priority, seq):
+                    self._queue.task_done()
+                    continue
+                self._queued[key] = None
             try:
                 blob = self._read(key)
                 if blob is not None:
@@ -184,8 +195,9 @@ class AssetPrefetcher:
                         self._swept += 1
             finally:
                 with self._idle:
-                    self._queued.discard(key)
+                    del self._queued[key]
                     self._idle.notify_all()
+                self._queue.task_done()
             if priority >= 9 and SWEEP_PAUSE_S:
                 self._stop.wait(SWEEP_PAUSE_S)
             elif priority < 9 and URGENT_PAUSE_S:

@@ -19,10 +19,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtGui import QIcon, QPixmap
-from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 RADIUS = 14.0
 MARGIN = 10
@@ -67,6 +67,9 @@ class TaskStatusBar(QWidget):
 
         self._state = BarState()
         self._minimal = os.environ.get("MIMI_STATUSBAR_MINIMAL", "0") == "1"
+        self._click = QTimer(self)
+        self._click.setSingleShot(True)
+        self._click.timeout.connect(self.open_requested.emit)
         self._drag_origin: QPoint | None = None
         self._drag_offset = QPoint()
         self._dragged = False
@@ -146,6 +149,8 @@ class TaskStatusBar(QWidget):
         记住的位置必须落在当前屏幕内：换显示器或改分辨率后，旧坐标可能
         完全在屏幕外，表现就是"状态条定在一个奇怪的地方再也不动"。
         """
+        if self._drag_origin is not None:
+            return
         if self._saved_pos is not None:
             x, y = self._saved_pos.x(), self._saved_pos.y()
             max_x = screen_rect.x() + screen_rect.width() - self.width()
@@ -153,9 +158,8 @@ class TaskStatusBar(QWidget):
             if screen_rect.x() <= x <= max_x and screen_rect.y() <= y <= max_y:
                 self.move(x, y)
                 return
-            # 越界：丢掉旧坐标，回默认位置并立刻持久化
+            # 越界时回到默认位置，保留磁盘记录供原显示器重新接入。
             self._saved_pos = None
-            self._save_pos()
         x = int(screen_rect.x() + (screen_rect.width() - self.width()) / 2)
         y = int(screen_rect.y() + 14)
         self.move(x, y)
@@ -164,6 +168,7 @@ class TaskStatusBar(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self._click.stop()
             self._drag_origin = event.globalPosition().toPoint()
             self._drag_offset = self._drag_origin - self.pos()
             self._dragged = False
@@ -180,19 +185,28 @@ class TaskStatusBar(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if self._drag_origin is not None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_origin is not None:
             if self._dragged:
                 self._saved_pos = self.pos()
                 self._save_pos()
             else:
-                self.open_requested.emit()
+                self._click.start(QApplication.doubleClickInterval())
             self._drag_origin = None
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self._click.stop()
+            self._drag_origin = None
             self.set_minimal(not self._minimal)
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._click.stop()
+        self._drag_origin = None
+        super().hideEvent(event)
 
     # ---------------------------------------------------------------- 绘制
 

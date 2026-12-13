@@ -121,6 +121,24 @@ class TaskBarInteractionTests(unittest.TestCase):
         bar.set_minimal(False)
         self.assertEqual(bar.height(), normal)
 
+    def test_double_click_toggles_without_opening_a_task(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from mimi_pet.task_bar import BarState, TaskStatusBar
+        bar = TaskStatusBar()
+        self.addCleanup(bar.close)
+        bar.set_state(BarState(title="任务"))
+        opened = []
+        bar.open_requested.connect(lambda: opened.append(True))
+        before = bar.is_minimal()
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton)
+        self.assertTrue(bar._click.isActive())
+        QTest.mouseDClick(bar, Qt.MouseButton.LeftButton)
+        QTest.mouseRelease(bar, Qt.MouseButton.LeftButton)
+        self.assertFalse(bar._click.isActive())
+        self.assertEqual(opened, [])
+        self.assertNotEqual(bar.is_minimal(), before)
+
     def test_position_persistence(self):
         import os
         with tempfile.TemporaryDirectory() as tmp:

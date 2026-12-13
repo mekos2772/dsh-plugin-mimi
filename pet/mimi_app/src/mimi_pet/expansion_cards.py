@@ -12,12 +12,11 @@
 
 from __future__ import annotations
 
-from typing import Callable
-
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QListWidget, QListWidgetItem,
+    QMessageBox, QTabBar, QTimeEdit,
     QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -25,7 +24,14 @@ CARD_QSS = """
 QDialog { background: #ffffff; }
 QLabel { color: #262a38; font-size: 13px; }
 QLabel#hint { color: #788499; font-size: 11px; }
-QLineEdit, QPlainTextEdit {
+QTabBar::tab { padding: 6px 10px; color: #4a5266; background: #eef1f7; }
+QTabBar::tab:selected { background: #5d81df; color: white; }
+QListWidget::item { padding: 6px; }
+QListWidget::item:selected { background: #dfe8ff; color: #27488a; }
+QPushButton#day { background: #eef1f7; color: #4a5266; padding: 5px 6px; }
+QPushButton#day:checked { background: #5d81df; color: white; }
+QCheckBox, QComboBox, QSpinBox, QTimeEdit { color: #262a38; background: white; }
+QLineEdit, QPlainTextEdit, QListWidget {
     background: #f7f8fb; border: 1px solid #d9dee9; border-radius: 6px;
     padding: 6px; color: #262a38; font-size: 13px;
 }
@@ -36,14 +42,6 @@ QPushButton {
 QPushButton#secondary { background: #eef1f7; color: #4a5266; }
 QPushButton:disabled { background: #dfe3ec; color: #9aa3b5; }
 """
-
-
-def _screen_geometry() -> tuple[int, int, int, int]:
-    screen = QGuiApplication.primaryScreen()
-    if screen is None:
-        return 0, 0, 800, 600
-    geo = screen.availableGeometry()
-    return geo.x(), geo.y(), geo.width(), geo.height()
 
 
 class _Card(QDialog):
@@ -62,7 +60,7 @@ class _Card(QDialog):
         self.setModal(False)
         self.setMinimumWidth(340)
         self._root = QVBoxLayout(self)
-        self._root.setContentsMargins(16, 14, 16, 14)
+        self._root.setContentsMargins(14, 12, 14, 12)
         self._root.setSpacing(8)
         heading = QLabel(title)
         heading.setStyleSheet("font-size: 15px; font-weight: 600;")
@@ -83,8 +81,14 @@ class _Card(QDialog):
 
     def show_centered(self) -> None:
         self.adjustSize()
-        x, y, w, h = _screen_geometry()
-        self.move(x + (w - self.width()) // 2, y + int(h * 0.62))
+        parent = self.parentWidget()
+        screen = QGuiApplication.screenAt(parent.frameGeometry().center()) if parent else None
+        screen = screen or self.screen() or QGuiApplication.primaryScreen()
+        if screen:
+            area = screen.availableGeometry()
+            self.resize(min(self.width(), area.width()), min(self.height(), area.height()))
+            self.move(area.x() + (area.width() - self.width()) // 2,
+                      area.y() + int((area.height() - self.height()) * 0.62))
         self.show()
         self.raise_()
         self.activateWindow()
@@ -127,6 +131,8 @@ class NoteCard(_Card):
         raw = self.tags.text().strip()
         tags = [t.strip() for t in raw.replace("，", ",").split(",") if t.strip()]
         self.submitted.emit(text, tags)
+
+    def finish(self) -> None:
         self.body.clear()
         self.tags.clear()
         self.status.setText("")
@@ -188,6 +194,8 @@ class TaskCard(_Card):
             self.status.setText("至少写一步。")
             return
         self.submitted.emit(title, steps)
+
+    def finish(self) -> None:
         self.title_edit.clear()
         for edit in self.step_edits:
             edit.clear()
@@ -222,7 +230,7 @@ class WrapupCard(_Card):
         self.scene.addItem("只关掉小灯", "lamp_off")
         self._root.addWidget(self.scene)
 
-        self.keep_tasks = QCheckBox("把当前任务留在列表里")
+        self.keep_tasks = QCheckBox("在收尾记录中附上当前任务")
         self.keep_tasks.setChecked(True)
         self._root.addWidget(self.keep_tasks)
 
@@ -242,10 +250,9 @@ class WrapupCard(_Card):
         self.submitted.emit(
             self.next_step.text().strip(), self.scene.currentData() or "keep"
         )
-        self.close()
 
     def open_card(self, *, next_step: str = "") -> None:
-        if next_step:
+        if not self.next_step.isModified():
             self.next_step.setText(next_step)
         self.show_centered()
         self.next_step.setFocus()
@@ -254,9 +261,7 @@ class WrapupCard(_Card):
 class HealthCard(_Card):
     """F08 一张健康小卡：做过了 / 稍后 / 今天先关。"""
 
-    done_clicked = Signal()
-    snooze_clicked = Signal()
-    mute_clicked = Signal()
+    response = Signal(str, str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("休息一下", parent)
@@ -267,48 +272,53 @@ class HealthCard(_Card):
         row = self.add_row()
         mute = QPushButton("今天先关")
         mute.setObjectName("secondary")
-        mute.clicked.connect(self._mute)
+        mute.clicked.connect(lambda: self.respond("mute"))
         row.addWidget(mute)
         row.addStretch(1)
         later = QPushButton("稍后 10 分钟")
         later.setObjectName("secondary")
-        later.clicked.connect(self._snooze)
+        later.clicked.connect(lambda: self.respond("snooze"))
         row.addWidget(later)
         done = QPushButton("做过了")
         done.setDefault(True)
-        done.clicked.connect(self._done)
+        done.clicked.connect(lambda: self.respond("done"))
         row.addWidget(done)
+        self.occurrence_id = ""
+        self.kind = ""
+        self.rejected.connect(lambda: self.respond("dismiss"))
 
-    def _done(self) -> None:
-        self.done_clicked.emit()
-        self.close()
+    def respond(self, action: str) -> None:
+        if self.occurrence_id:
+            oid, self.occurrence_id = self.occurrence_id, ""
+            self.hide()
+            self.response.emit(action, oid, self.kind)
 
-    def _snooze(self) -> None:
-        self.snooze_clicked.emit()
-        self.close()
-
-    def _mute(self) -> None:
-        self.mute_clicked.emit()
-        self.close()
-
-    def open_card(self, name: str) -> None:
-        self.message.setText(f"{name}时间到啦，要不要一起？")
-        self.show_centered()
+    def show_due(self, due: dict | None) -> None:
+        if not due:
+            self.occurrence_id = ""
+            self.hide()
+        elif due["id"] != self.occurrence_id:
+            self.occurrence_id, self.kind = due["id"], due["kind"]
+            self.message.setText(f"{due['name']}时间到啦，要不要一起？（Esc 跳过本次）")
+            self.show_centered()
 
 
 class HealthSettingsCard(_Card):
     """F08 计划配置：间隔、时段、每日上限。"""
 
-    saved = Signal(str, int, int)
+    saved = Signal(str, bool, int, int, list, list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("健康小卡设置", parent)
-        self.add_hint("只在本机计算，不会记录你的健康数据。")
+        self._root.setSpacing(5)
+        self.add_hint("每种提醒单独保存，跨午夜的时段按开始日计算。")
         self.kind = QComboBox()
         for key, label in (("water", "喝口水"), ("eyes", "看看远处"), ("stretch", "活动肩颈")):
             self.kind.addItem(label, key)
         form = QFormLayout()
         form.addRow("提醒什么", self.kind)
+        self.enabled = QCheckBox("开启这项提醒")
+        form.addRow("", self.enabled)
         self.interval = QSpinBox()
         self.interval.setRange(15, 180)
         self.interval.setSingleStep(5)
@@ -320,7 +330,36 @@ class HealthSettingsCard(_Card):
         self.cap.setValue(4)
         self.cap.setSuffix(" 次/天")
         form.addRow("每日上限", self.cap)
+        week = QHBoxLayout()
+        week.setSpacing(3)
+        self.days = []
+        for day in "一二三四五六日":
+            button = QPushButton(day)
+            button.setObjectName("day")
+            button.setAccessibleName("周" + day)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            week.addWidget(button)
+            self.days.append(button)
+        form.addRow("每周", week)
+        self.second = QCheckBox("时段二")
+        self.hours = []
+        for label in ("时段一", self.second):
+            row = QHBoxLayout()
+            start, end = QTimeEdit(), QTimeEdit()
+            for control in (start, end):
+                control.setDisplayFormat("HH:mm")
+                if label is self.second:
+                    self.second.toggled.connect(control.setEnabled)
+            row.addWidget(start)
+            row.addWidget(QLabel("至"))
+            row.addWidget(end)
+            form.addRow(label, row)
+            self.hours.append((start, end))
         self._root.addLayout(form)
+        self.status = self.add_hint("")
+        self.plans = {}
+        self.kind.currentIndexChanged.connect(self._load_plan)
 
         row = self.add_row()
         row.addStretch(1)
@@ -334,153 +373,197 @@ class HealthSettingsCard(_Card):
         row.addWidget(save)
 
     def _submit(self) -> None:
-        self.saved.emit(self.kind.currentData(), self.interval.value(), self.cap.value())
-        self.close()
+        days = [i for i, day in enumerate(self.days, 1) if day.isChecked()]
+        windows = [(start.time().msecsSinceStartOfDay() // 60000, end.time().msecsSinceStartOfDay() // 60000)
+                   for start, end in self.hours[:2 if self.second.isChecked() else 1]]
+        self.saved.emit(self.kind.currentData(), self.enabled.isChecked(),
+                        self.interval.value(), self.cap.value(), days, windows)
 
-    def open_card(self, *, kind: str = "water", interval: int = 60, cap: int = 4) -> None:
-        index = self.kind.findData(kind)
-        if index >= 0:
-            self.kind.setCurrentIndex(index)
-        self.interval.setValue(interval)
-        self.cap.setValue(cap)
+    def _load_plan(self):
+        plan = self.plans.get(self.kind.currentData())
+        if plan:
+            self.enabled.setChecked(plan["enabled"])
+            self.interval.setValue(plan["interval_minutes"])
+            self.cap.setValue(plan["daily_cap"])
+            for index, button in enumerate(self.days, 1):
+                button.setChecked(index in plan["weekdays"])
+            self.second.setChecked(len(plan["windows"]) > 1)
+            for index, controls in enumerate(self.hours):
+                period = plan["windows"][index] if index < len(plan["windows"]) else (19 * 60, 21 * 60)
+                for control, minute in zip(controls, period):
+                    control.setTime(QTime(minute // 60, minute % 60))
+                    control.setEnabled(index == 0 or self.second.isChecked())
+            self.status.setText("今天已静音。" if plan["muted"] else "保存当前选中的计划。")
+
+    def open_card(self, plans):
+        self.plans = {p["kind"]: p for p in plans}
+        self._load_plan()
         self.show_centered()
 
 
-class NotesCard(_Card):
-    """F01 便签列表：搜索、打开、归档、删除。"""
+class _ListCard(_Card):
+    """只渲染列表中的文本，固定操作区留给当前选择，避免每行创建一组按钮。"""
 
+    def __init__(self, title, sections, parent=None):
+        super().__init__(title, parent)
+        self.setMinimumWidth(380)
+        self._root.setSpacing(6)
+        self.tabs = QTabBar()
+        self.tabs.setExpanding(True)
+        for label, key in sections:
+            self.tabs.setTabData(self.tabs.addTab(label), key)
+        self._root.addWidget(self.tabs)
+        self.items = QListWidget()
+        self.items.setUniformItemSizes(True)
+        self.items.setMinimumHeight(72)
+        self.items.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._root.addWidget(self.items, 1)
+        self.detail = self.add_hint("")
+        self.detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail.setFixedHeight(42)
+        self.detail.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.status = self.add_hint("")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setFixedHeight(32)
+        self.actions = self.add_row()
+        self.footer = self.add_row()
+        self.footer.addStretch(1)
+        self.button("关闭", self.close, footer=True)
+        self.items.currentRowChanged.connect(self._selection_changed)
+        self.tabs.currentChanged.connect(self._section_changed)
+
+    def sizeHint(self):
+        return QSize(460, 480)
+
+    @property
+    def section(self):
+        return self.tabs.tabData(self.tabs.currentIndex())
+
+    def _section_changed(self):
+        self.items.setCurrentRow(-1)
+        self.feedback("")
+        self.refresh_requested.emit()
+
+    def button(self, text, callback, *, primary=False, footer=False):
+        button = QPushButton(text)
+        button.setAutoDefault(False)
+        if not primary:
+            button.setObjectName("secondary")
+        button.clicked.connect(lambda _checked=False: callback())
+        if footer:
+            self.footer.insertWidget(0, button)
+        else:
+            self.actions.addWidget(button)
+        return button
+
+    def feedback(self, message):
+        self.status.setText(message)
+        self.status.setToolTip(message)
+
+    def selected(self):
+        item = self.items.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def fill(self, entries, empty_text):
+        old_id = (self.selected() or {}).get("id")
+        row = self.items.currentRow()
+        with QSignalBlocker(self.items):
+            self.items.clear()
+            for title, data in entries:
+                item = QListWidgetItem(title, self.items)
+                item.setData(Qt.ItemDataRole.UserRole, data)
+                item.setToolTip(title)
+                if data["id"] == old_id:
+                    row = self.items.count() - 1
+            self.items.setCurrentRow(min(max(0, row), self.items.count() - 1))
+        self._selection_changed()
+        if not entries:
+            self.detail.setToolTip("")
+            self.detail.setText(empty_text)
+
+
+class NotesCard(_ListCard):
+    refresh_requested = Signal()
     open_note = Signal(str)
     archive_note = Signal(str, bool)
     trash_note = Signal(str)
     new_note = Signal()
-    search_changed = Signal(str)
-    show_trash = Signal()
     restore_note = Signal(str)
     purge_note = Signal(str)
     export_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("便签", parent)
-        self.setMinimumWidth(380)
-        self.setMinimumHeight(320)
-
+    def __init__(self, parent=None):
+        super().__init__("便签", [("全部", "all"), ("归档", "archived"), ("回收站", "trashed")], parent)
         self.query = QLineEdit()
         self.query.setPlaceholderText("搜索标题、正文或标签")
-        self.query.textChanged.connect(self.search_changed.emit)
-        self._root.addWidget(self.query)
+        self.query.setClearButtonEnabled(True)
+        self.query.textChanged.connect(self._section_changed)
+        self._root.insertWidget(2, self.query)
+        self.edit = self.button("编辑", self._edit, primary=True)
+        self.archive = self.button("归档", self._archive)
+        self.trash = self.button("删除", lambda: self.trash_note.emit(self.selected()["id"]))
+        self.restore = self.button("恢复", lambda: self.restore_note.emit(self.selected()["id"]), primary=True)
+        self.purge = self.button("永久删除…", self._purge)
+        self.button("导出全部…", self.export_requested.emit, footer=True)
+        self.button("记一条", self.new_note.emit, primary=True, footer=True)
+        self.items.itemActivated.connect(self._edit)
+        self.query.returnPressed.connect(self._edit)
 
-        self.list_container = QWidget()
-        self.list_layout = QVBoxLayout(self.list_container)
-        self.list_layout.setContentsMargins(0, 0, 0, 0)
-        self.list_layout.setSpacing(4)
-        self._root.addWidget(self.list_container, 1)
+    def _edit(self):
+        if self.selected() and self.section != "trashed":
+            self.open_note.emit(self.selected()["id"])
 
-        self.empty = self.add_hint("还没有便签。点下面的「记一条」开始。")
-        row = self.add_row()
-        add = QPushButton("记一条")
-        add.clicked.connect(self.new_note.emit)
-        row.addWidget(add)
-        trash = QPushButton("回收站")
-        trash.setObjectName("secondary")
-        trash.clicked.connect(self.show_trash.emit)
-        row.addWidget(trash)
-        export = QPushButton("导出")
-        export.setObjectName("secondary")
-        export.clicked.connect(self.export_requested.emit)
-        row.addWidget(export)
-        row.addStretch(1)
-        close = QPushButton("关闭")
-        close.setObjectName("secondary")
-        close.clicked.connect(self.close)
-        row.addWidget(close)
+    def _archive(self):
+        note = self.selected()
+        self.archive_note.emit(note["id"], not note["archived"])
 
-    def set_items(self, items: list[dict]) -> None:
-        while self.list_layout.count():
-            item = self.list_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self.empty.setVisible(not items)
-        for note in items:
-            row = QWidget()
-            line = QHBoxLayout(row)
-            line.setContentsMargins(0, 0, 0, 0)
-            line.setSpacing(6)
-            button = QPushButton(note.get("title") or "（空便签）")
-            button.setObjectName("secondary")
-            button.setStyleSheet("text-align: left; padding: 5px 8px;")
-            button.setToolTip(note.get("excerpt") or note.get("title") or "")
-            note_id = note.get("id", "")
-            button.clicked.connect(lambda _c=False, nid=note_id: self.open_note.emit(nid))
-            line.addWidget(button, 1)
-            if note.get("archived"):
-                tag = QLabel("归档")
-                tag.setObjectName("hint")
-                line.addWidget(tag)
-            arch = QPushButton("归档" if not note.get("archived") else "恢复")
-            arch.setObjectName("secondary")
-            arch.clicked.connect(
-                lambda _c=False, nid=note_id, cur=bool(note.get("archived")):
-                self.archive_note.emit(nid, not cur)
-            )
-            line.addWidget(arch)
-            trash = QPushButton("删除")
-            trash.setObjectName("secondary")
-            trash.clicked.connect(lambda _c=False, nid=note_id: self.trash_note.emit(nid))
-            line.addWidget(trash)
-            self.list_layout.addWidget(row)
-        self.list_layout.addStretch(1)
+    def _purge(self):
+        note = self.selected()
+        if not note:
+            return
+        reply = QMessageBox.question(
+            self, "永久删除", f"永久删除「{note['title']}」？删除后无法恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.purge_note.emit(note["id"])
 
-    def set_trash(self, items: list[dict]) -> None:
-        """回收站视图：只有恢复和永久删除两个动作。"""
-        while self.list_layout.count():
-            item = self.list_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self.empty.setVisible(not items)
-        self.empty.setText("回收站是空的。")
-        for note in items:
-            row = QWidget()
-            line = QHBoxLayout(row)
-            line.setContentsMargins(0, 0, 0, 0)
-            label = QLabel(note.get("title") or "（空便签）")
-            line.addWidget(label, 1)
-            note_id = note.get("id", "")
-            restore = QPushButton("恢复")
-            restore.setObjectName("secondary")
-            restore.clicked.connect(lambda _c=False, nid=note_id: self.restore_note.emit(nid))
-            line.addWidget(restore)
-            purge = QPushButton("永久删除")
-            purge.setObjectName("secondary")
-            purge.clicked.connect(lambda _c=False, nid=note_id: self.purge_note.emit(nid))
-            line.addWidget(purge)
-            self.list_layout.addWidget(row)
-        self.list_layout.addStretch(1)
-
-    def open_card(self, *, query: str = "") -> None:
-        if query:
-            self.query.setText(query)
-        self.show_centered()
-        self.query.setFocus()
+    def _selection_changed(self):
+        note = self.selected()
+        trash = self.section == "trashed"
+        for btn in (self.edit, self.archive, self.trash):
+            btn.setVisible(bool(note) and not trash)
+        for btn in (self.restore, self.purge):
+            btn.setVisible(bool(note) and trash)
+        if note:
+            self.archive.setText("取消归档" if note["archived"] else "归档")
+            self.detail.setText(note["detail"])
+            self.detail.setToolTip(note["detail"])
 
 
 class NoteEditorCard(_Card):
-    """编辑一条已有便签。"""
+    saved = Signal(str, str, str, int)
+    save_copy = Signal(str, str)
 
-    saved = Signal(str, str, int)     # (note_id, body, expected_revision)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent=None):
         super().__init__("编辑便签", parent)
         self._note_id = ""
         self._revision = 0
+        self._drafts = {}
         self.body = QPlainTextEdit()
         self.body.setFixedHeight(150)
         self._root.addWidget(self.body)
+        self.tags = QLineEdit()
+        self.tags.setPlaceholderText("标签，逗号分隔（可留空）")
+        self._root.addWidget(self.tags)
         self.meta = self.add_hint("")
         row = self.add_row()
+        self.copy_button = QPushButton("另存副本")
+        self.copy_button.clicked.connect(lambda: self.save_copy.emit(self.body.toPlainText(), self.tags.text()))
+        row.addWidget(self.copy_button)
         row.addStretch(1)
-        cancel = QPushButton("取消")
+        cancel = QPushButton("关闭")
         cancel.setObjectName("secondary")
         cancel.clicked.connect(self.close)
         row.addWidget(cancel)
@@ -489,100 +572,82 @@ class NoteEditorCard(_Card):
         save.clicked.connect(self._submit)
         row.addWidget(save)
 
-    def _submit(self) -> None:
-        text = self.body.toPlainText().strip()
-        if not text:
-            self.meta.setText("内容不能为空。")
-            return
-        self.saved.emit(self._note_id, text, self._revision)
-        self.close()
+    def _submit(self):
+        self.saved.emit(self._note_id, self.body.toPlainText(), self.tags.text(), self._revision)
 
-    def open_note(self, note) -> None:
+    def _remember(self):
+        if self._note_id and (self.body.document().isModified() or self.tags.isModified()):
+            self._drafts[self._note_id] = (self.body.toPlainText(), self.tags.text(), self._revision)
+
+    def finish(self):
+        self._drafts.pop(self._note_id, None)
+        self._note_id = ""
+        self.accept()
+
+    def forget(self, nid):
+        self._drafts.pop(nid, None)
+        if self._note_id == nid:
+            self.finish()
+            self.body.clear()
+            self.tags.clear()
+
+    def open_note(self, note):
+        self._remember()
         self._note_id = note.id
-        self._revision = note.revision
-        self.body.setPlainText(note.body)
-        stamp = ""
-        if note.updated_at:
-            import time as _time
-            stamp = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(note.updated_at))
-        tags = " ".join(f"#{t}" for t in note.tags)
-        self.meta.setText(" · ".join(x for x in (stamp, tags) if x) or "还没有标签。")
+        draft = self._drafts.get(note.id)
+        body, tags, self._revision = draft or (note.body, ", ".join(note.tags), note.revision)
+        self.body.setPlainText(body)
+        self.tags.setText(tags)
+        conflict = self._revision != note.revision
+        self.copy_button.setVisible(conflict)
+        self.meta.setText("原便签已更改，请另存副本。" if conflict else
+                          "已恢复本次运行中的草稿。" if draft else "正文最多 2000 字，最多 5 个标签。")
         self.show_centered()
         self.body.setFocus()
 
 
-class TaskListCard(_Card):
-    """F02 任务列表：继续、暂停、取消。"""
-
-    activate_task = Signal(str)
-    pause_task = Signal(str)
-    cancel_task = Signal(str)
-    undo_step = Signal(str)
+class TaskListCard(_ListCard):
+    refresh_requested = Signal()
+    task_action = Signal(str, str, str)
     new_task = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("陪我做件事", parent)
-        self.setMinimumWidth(380)
-        self.list_container = QWidget()
-        self.list_layout = QVBoxLayout(self.list_container)
-        self.list_layout.setContentsMargins(0, 0, 0, 0)
-        self.list_layout.setSpacing(6)
-        self._root.addWidget(self.list_container, 1)
-        self.empty = self.add_hint("现在没有进行中的任务。")
-        row = self.add_row()
-        add = QPushButton("新任务")
-        add.clicked.connect(self.new_task.emit)
-        row.addWidget(add)
-        row.addStretch(1)
-        close = QPushButton("关闭")
-        close.setObjectName("secondary")
-        close.clicked.connect(self.close)
-        row.addWidget(close)
+    def __init__(self, parent=None):
+        super().__init__("陪我做件事", [("未完成", "open"), ("已完成", "completed"), ("已取消", "cancelled")], parent)
+        self.controls = {}
+        for op, text in (("complete", "完成这一步"), ("activate", "接着做"), ("pause", "暂停"),
+                         ("undo", "撤销上一步"), ("cancel", "取消任务"), ("reopen", "恢复任务")):
+            self.controls[op] = self.button(text, lambda key=op: self._act(key),
+                                             primary=op in ("complete", "activate", "reopen"))
+        self.button("新任务", self.new_task.emit, primary=True, footer=True)
+        self._click_guard = QTimer(self)
+        self._click_guard.setSingleShot(True)
+        self._click_guard.timeout.connect(lambda: self.controls["complete"].setEnabled(True))
 
-    def set_items(self, items: list[dict]) -> None:
-        while self.list_layout.count():
-            item = self.list_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self.empty.setVisible(not items)
-        for task in items:
-            box = QWidget()
-            layout = QVBoxLayout(box)
-            layout.setContentsMargins(0, 2, 0, 2)
-            layout.setSpacing(3)
-            head = QLabel(f"{task['title']}　{task['progress']}")
-            head.setStyleSheet("font-weight: 600;")
-            layout.addWidget(head)
-            if task.get("current"):
-                step = QLabel(f"现在：{task['current']}")
-                step.setObjectName("hint")
-                layout.addWidget(step)
-            buttons = QHBoxLayout()
-            buttons.setSpacing(6)
-            task_id = task["id"]
-            if task.get("status") == "active":
-                pause = QPushButton("先停一下")
-                pause.setObjectName("secondary")
-                pause.clicked.connect(lambda _c=False, tid=task_id: self.pause_task.emit(tid))
-                buttons.addWidget(pause)
-                if task.get("done_steps"):
-                    undo = QPushButton("撤销上一步")
-                    undo.setObjectName("secondary")
-                    undo.clicked.connect(lambda _c=False, tid=task_id: self.undo_step.emit(tid))
-                    buttons.addWidget(undo)
+    def _act(self, op):
+        task = self.selected()
+        if task:
+            if op == "complete":
+                # 列表会同步换成下一步，双击的第二下不能误勾新步骤。
+                self.controls["complete"].setEnabled(False)
+                self._click_guard.start(QApplication.doubleClickInterval())
+            self.task_action.emit(op, task["id"], task["step_id"])
+
+    def _selection_changed(self):
+        task = self.selected()
+        visible = set()
+        if task:
+            self.detail.setText(task["detail"])
+            self.detail.setToolTip(task["detail"])
+            status = task["status"]
+            if status == "active":
+                visible = {"complete", "pause", "cancel"}
+                if task["done"]:
+                    visible.add("undo")
+            elif status == "completed":
+                visible = {"undo"}
+            elif status == "cancelled":
+                visible = {"reopen"}
             else:
-                go = QPushButton("接着做")
-                go.clicked.connect(lambda _c=False, tid=task_id: self.activate_task.emit(tid))
-                buttons.addWidget(go)
-            cancel = QPushButton("取消")
-            cancel.setObjectName("secondary")
-            cancel.clicked.connect(lambda _c=False, tid=task_id: self.cancel_task.emit(tid))
-            buttons.addWidget(cancel)
-            buttons.addStretch(1)
-            layout.addLayout(buttons)
-            self.list_layout.addWidget(box)
-        self.list_layout.addStretch(1)
-
-    def open_card(self) -> None:
-        self.show_centered()
+                visible = {"activate", "cancel"}
+        for op, button in self.controls.items():
+            button.setVisible(op in visible)
