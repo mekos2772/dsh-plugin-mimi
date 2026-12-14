@@ -1,7 +1,7 @@
 {
   "name": "mimi-desktop-pet",
-  "version": "1.1.1",
-  "description": "鲸鱼娘 Mimi 超级桌面助理：DeepSeek Harness 桌面伴侣，内置 Windows Computer Use，支持观察、点击、输入、滚动与操作后验证。",
+  "version": "1.2.0",
+  "description": "Mimi 桌宠与 AI 助手，支持今日清单、专注提醒、任务拆解与可撤销的桌面文件分类。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -17,6 +17,11 @@
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
+    "docs/ASSISTANT.md",
+    "docs/REFACTOR-PLAN.md",
+    "docs/mimi-today.png",
+    "docs/RELEASE-1.1.0.md",
+    "docs/PLAN-ASSET-SPLIT.md",
     "pet/**",
     "!pet/assets/characters/mimi/library_v1/candidates/**",
     "!pet/mimi_app/config/agent_session.json",
