@@ -14,7 +14,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QCursor, QGuiApplication
-from PySide6.QtNetwork import QLocalServer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 from .action_library import ActionLibrary
@@ -78,6 +78,34 @@ def desktop_bounds() -> WorkArea | None:
     return union_bounds(qt_work_areas())
 
 
+def _claim_instance(server: QLocalServer, key: str, wait_s: float = 0.0) -> bool:
+    """Own the single-pet name, or report that a live pet already owns it.
+
+    ``wait_s`` gives a pet that is still saving and exiting time to release
+    the name, so a plugin restart does not mistake it for a duplicate.
+    """
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        if server.listen(key):
+            return True
+        # On macOS, unlinking a live socket would let two pets share a save.
+        probe = QLocalSocket()
+        probe.connectToServer(key)
+        if probe.waitForConnected(250):
+            probe.abort()
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+            continue
+        if probe.error() not in (QLocalSocket.LocalSocketError.ConnectionRefusedError,
+                                 QLocalSocket.LocalSocketError.ServerNotFoundError):
+            raise RuntimeError(f"无法确认 Mimi 是否已在运行：{probe.errorString()}")
+        QLocalServer.removeServer(key)
+        if not server.listen(key):
+            raise RuntimeError(server.errorString())
+        return True
+
+
 def run() -> int:
     # 测试里可能已经建过 QApplication（Qt 不允许两个实例），复用它。
     app = QApplication.instance() or QApplication(sys.argv)
@@ -86,14 +114,10 @@ def run() -> int:
     app.setApplicationName("Mimi 桌宠")
     app.setQuitOnLastWindowClosed(True)
 
-    # Single desktop pet: when DSH's plugin auto-start collides with a
-    # manually launched pet, the latecomer exits instead of stacking a
-    # second overlapping character. removeServer clears a stale owner.
     singleton = QLocalServer()
-    if not singleton.listen(SINGLETON_KEY):
-        QLocalServer.removeServer(SINGLETON_KEY)
-        if not singleton.listen(SINGLETON_KEY):
-            return 0
+    plugin_owned = os.environ.get("MIMI_COMPANION_IPC") == "stdio-v1"
+    if not _claim_instance(singleton, SINGLETON_KEY, wait_s=2.5 if plugin_owned else 0.0):
+        return 3 if plugin_owned else 0
 
     config = load_config()
     library = ActionLibrary(Path(config["asset_manifest"]))
@@ -263,7 +287,9 @@ def run() -> int:
     integration.on_activity = position_panel_at_pet
     window.head_hovered.connect(on_head_hovered)
     window.set_dsh_integration(integration)
-    integration.start()
+    # An explicitly empty host means the plugin only provides the local pipe.
+    if integration.bridge.host:
+        integration.start()
 
     # DSH messages surface as transient speech bubbles above the head
     # (one bubble per message); clicking one focuses the input.
@@ -276,7 +302,7 @@ def run() -> int:
     # 会变成静默降级，很难排查。
     from .dsh_bridge import has_event_stream
 
-    if not has_event_stream():
+    if integration.bridge.host and not has_event_stream():
         QTimer.singleShot(3000, lambda: bubbles.add_bubble(
             "缺少 websocket-client，实时任务状态不可用；已退回 1 秒轮询。", "companion"))
 
@@ -900,7 +926,8 @@ def run() -> int:
     ticker.timeout.connect(on_tick)
     ticker.start()
     check.start()
-    dsh_poll.start()
+    if integration.bridge.host:
+        dsh_poll.start()
     dsh_drain.start()
     companion_timer.start()
     if companion_pipe is not None:

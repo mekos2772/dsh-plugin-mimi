@@ -215,6 +215,8 @@ class DshBridge:
         return method
 
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.host:
+            raise DshError("Mimi 正在本地运行，尚未连接 DSH。")
         self._auth.ensure()
         for attempt in range(2):
             request = urllib.request.Request(

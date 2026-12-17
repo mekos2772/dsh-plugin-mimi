@@ -125,7 +125,8 @@ def _root_id(root: Path) -> tuple[int, int]:
     for part in root.parts[1:]:
         if part.startswith(".") or Path(part).suffix.lower() in _PACKAGES:
             raise ValueError("请勿整理隐藏目录或软件包")
-    for parent in reversed(root.parents[:-1]):
+    # Path.parents only supports slicing from Python 3.10.
+    for parent in reversed(tuple(root.parents)[:-1]):
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError("请直接选择原目录，不能通过链接进入")

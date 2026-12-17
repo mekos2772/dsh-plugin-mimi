@@ -21,13 +21,13 @@
 
 ## 安装
 
-需要 **DSH `>=0.1.7-rc.1 <0.3.0`**、**Node.js ≥ 18**，以及一个装了 **PySide6** 的 **Python 3.11+**（桌宠窗口由它绘制）。
+需要 **DSH `>=0.1.7-rc.1 <0.4.0`**、**Node.js ≥ 18**，以及一个装了 **PySide6** 的 **Python 3.11+**（桌宠窗口由它绘制；已验证 DSH `0.3.0-rc.2`）。
 
 ### 方式一：从 npm 安装
 
 打开 DSH 的**插件**页，搜索 `mimi-desktop-pet` 安装，或在插件页选择「添加插件」并填入包名。
 
-> npm 上当前发布的是 `1.2.0`。
+> npm 上当前发布的是 `1.2.1`。
 
 ### 方式二：从本地目录安装
 
@@ -44,6 +44,10 @@ python -m pip install "PySide6>=6.7,<7" "websocket-client>=1.6"
 ```
 
 装了多个 Python 时，在插件设置里把 `python` 填成那个解释器的完整路径。
+
+从 1.2.1 起，宿主未提供旧版会话连接接口时，Mimi 也会启动。此时可以在桌面互动、记便签、建任务、设提醒，插件面板仍可控制专注计时。「问 Mimi」和工作模式的实时消息需要会话连接。
+
+Mimi 默认出现在主屏下沿中央。如果已单独打开桌宠，请先右键「退出 Mimi」，再到 DSH 会话顶部的 Mimi 面板里点「启动 Mimi」。
 
 ## 第一次打开
 
@@ -125,7 +129,7 @@ export QT_QPA_PLATFORM=offscreen PYTHONPATH=pet/mimi_app/src MIMI_DEBUG_LOG=0
 export APPDATA="$(mktemp -d)"
 python -m unittest discover -s pet/mimi_app/tests -q
 python -m mimi_pet --dry-run          # 不开窗口，检查素材与状态机
-node --test tests/companion-timers.test.mjs
+node --test tests/*.test.mjs
 ```
 
 完整用例、双倍缩放检查和性能基准见[重构计划与验收记录](docs/REFACTOR-PLAN.md)。

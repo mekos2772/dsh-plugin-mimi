@@ -413,7 +413,7 @@ class HealthPlanner:
         moment = _local(now)
         day = moment.date().isoformat()
         counts = self._counts(day)
-        full = counts.total() >= GLOBAL_DAILY_CAP
+        full = sum(counts.values()) >= GLOBAL_DAILY_CAP
         # 节流不能跳过时窗开始、午夜解除静音或延后到期。
         next_scan = min(now + self.SCAN_INTERVAL_S, (now // 60 + 1) * 60)
         changed = False
@@ -514,7 +514,7 @@ class HealthPlanner:
         occ.status = STATUS_EXPIRED
         if occ.snooze_count >= MAX_SNOOZE:
             return self._finish("已经推迟过两次了，这次先放过。")
-        if counts[plan.id] >= plan.daily_display_cap or counts.total() >= GLOBAL_DAILY_CAP:
+        if counts[plan.id] >= plan.daily_display_cap or sum(counts.values()) >= GLOBAL_DAILY_CAP:
             return self._finish("今天的提醒次数已用完，这次先跳过。")
         if target.date().isoformat() != occ.local_date or not self._in_window(plan, target, since=_local(now)):
             return self._finish("推迟后超出今天的提醒时段，这次先跳过。")

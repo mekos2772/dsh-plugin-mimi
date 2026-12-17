@@ -1,6 +1,6 @@
 {
   "name": "mimi-desktop-pet",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Mimi 桌宠与 AI 助手，支持今日清单、专注提醒、任务拆解与可撤销的桌面文件分类。",
   "type": "module",
   "main": "lib/index.js",
@@ -76,7 +76,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=18",
-    "dsh": ">=0.1.7-rc.1 <0.3.0"
+    "dsh": ">=0.1.7-rc.1 <0.4.0"
   },
   "publishConfig": {
     "access": "public"
